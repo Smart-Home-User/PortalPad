@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.size
 import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -83,6 +84,11 @@ class WidgetSearchActivity : ComponentActivity() {
             }
             pendingConfirm?.let { entry ->
                 androidx.compose.material3.AlertDialog(
+                    modifier = Modifier.border(
+                        1.dp,
+                        com.portalpad.app.ui.theme.AbPrimaryDim,
+                        androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                    ),
                     onDismissRequest = {
                         android.util.Log.d("PortalPadWidget", "phone-pick dialog dismissed (outside/back)")
                         pendingConfirm = null

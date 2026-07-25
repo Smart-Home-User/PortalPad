@@ -213,10 +213,28 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         return true
     }
 
+    /** Screen size / Side Mode under system mirror: the same numbers the GL quad
+     *  gets in the overlay pipeline, applied as a compositor display projection
+     *  instead (DRM-safe - frames never leave SurfaceFlinger). Returns the
+     *  backend's status string; grep DIAG-PROJECTION. */
+    fun setMirrorProjection(glassesDisplayId: Int, srcW: Int, srcH: Int, dst: android.graphics.Rect): String =
+        runCatching {
+            backend?.setMirrorProjection(
+                glassesDisplayId, srcW, srcH, dst.left, dst.top, dst.right, dst.bottom,
+            ) ?: "FAIL: no backend"
+        }.getOrElse { "threw: ${it.message}" }
+
     /** Restore the panel's original layerStack (undo [startSystemMirror]). Safe
      *  to call unconditionally on teardown/toggle-off. */
     fun stopSystemMirror(glassesDisplayId: Int) {
         val b = backend ?: return
+        // NB: no color-transform reset here - the display-token color transform is
+        // unreachable on this ROM (setDisplayColorTransform throws NoSuchMethod;
+        // Samsung exposes only a layer-level setColorTransform). So no display
+        // matrix is ever set under mirror, and there's nothing to reset. If a
+        // future ROM gains a working display color transform AND we apply it under
+        // mirror, restore the identity reset here (same lingering-state trap the
+        // projection has - see stopLayerStackMirror's projection reset).
         val res = runCatching { b.stopLayerStackMirror(glassesDisplayId) }
             .getOrElse { "threw: ${it.message}" }
         Log.w(TAG, "SYSTEM-MIRROR stop → $res")

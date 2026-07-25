@@ -8,6 +8,8 @@ import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +21,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AirplanemodeActive
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothDisabled
@@ -40,6 +47,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ComposeView
@@ -479,6 +489,17 @@ class QuickSettingsOverlay(
                         },
                     )
                 }
+                // Row 3 — media volume, full grid width (3 tiles + 2 gaps). The
+                // column's spacedBy(tileGap) keeps the panel's existing rhythm; the
+                // panel just grows by one row (SH's spec). Styled from the same
+                // strong/muted/accent trio as the tiles so it reads as a sibling.
+                VolumePill(
+                    width = tileWidthDp * 3 + tileGap * 2,
+                    padV = tilePadV,
+                    textSize = statusSp,
+                    iconSize = tileIconDp,
+                    accent = accent, strong = strong, muted = muted,
+                )
             }
         }
     }
@@ -497,6 +518,111 @@ class QuickSettingsOverlay(
                 )
             }
         }.start()
+    }
+
+    /**
+     * Row 3 of the panel: media volume. Percent on the left, mute toggle on the
+     * right, tap-or-drag track between (this overlay receives real dispatched
+     * touches from the injected cursor - unlike the top bar's hit-test flow - so
+     * drag works). Writes go through MediaController.setVolumePct, whose
+     * single-thread executor already serializes rapid drag calls (it was built
+     * for a slider). The VOLUME_CHANGED broadcast reconciles changes made
+     * elsewhere (hardware keys, remote interface) while the panel is open, same
+     * receiver pattern as the Bluetooth tile.
+     */
+    @Composable
+    private fun VolumePill(
+        width: androidx.compose.ui.unit.Dp,
+        padV: androidx.compose.ui.unit.Dp,
+        textSize: androidx.compose.ui.unit.TextUnit,
+        iconSize: androidx.compose.ui.unit.Dp,
+        accent: Color,
+        strong: Color,
+        muted: Color,
+    ) {
+        val media = com.portalpad.app.PortalPadApp.instance.media
+        val pillCtx = LocalContext.current
+        var pct by remember { mutableStateOf(media.volumePct()) }
+        var isMuted by remember { mutableStateOf(media.isMuted()) }
+        DisposableEffect(Unit) {
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: android.content.Intent?) {
+                    pct = media.volumePct(); isMuted = media.isMuted()
+                }
+            }
+            runCatching {
+                pillCtx.registerReceiver(
+                    receiver,
+                    android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION"),
+                )
+            }
+            onDispose { runCatching { pillCtx.unregisterReceiver(receiver) } }
+        }
+        // Matches the OFF-tile background so the pill reads as a control surface,
+        // not a highlighted state; the accent lives in the fill and the icon.
+        Row(
+            Modifier
+                .width(width)
+                .clip(RoundedCornerShape(14.dp))
+                .background(strong.copy(alpha = 0.10f))
+                .padding(horizontal = 14.dp, vertical = padV),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "$pct%",
+                color = strong,
+                fontSize = textSize,
+                fontWeight = FontWeight.SemiBold,
+                // Fixed min width so the track does not jitter as digits change.
+                modifier = Modifier.widthIn(min = 40.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            var trackWidthPx by remember { mutableStateOf(1f) }
+            fun setFromX(x: Float) {
+                val p = ((x / trackWidthPx) * 100f).toInt().coerceIn(0, 100)
+                pct = p
+                if (p > 0) isMuted = false
+                media.setVolumePct(p)
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .height(10.dp)
+                    .onGloballyPositioned {
+                        trackWidthPx = it.size.width.toFloat().coerceAtLeast(1f)
+                    }
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(strong.copy(alpha = 0.15f))
+                    .pointerInput(Unit) { detectTapGestures { o -> setFromX(o.x) } }
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures { change, _ -> setFromX(change.position.x) }
+                    },
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth((pct / 100f).coerceIn(0f, 1f))
+                        .background(accent),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                if (isMuted || pct == 0) Icons.AutoMirrored.Filled.VolumeOff
+                else Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = if (isMuted) "Unmute" else "Mute",
+                tint = if (isMuted || pct == 0) muted else accent,
+                modifier = Modifier
+                    .size(iconSize)
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        // mute() is a smart toggle: saves the level, restores it on
+                        // unmute (Samsung's own restore lands at volume 1).
+                        media.mute()
+                        isMuted = media.isMuted()
+                        pct = media.volumePct()
+                    },
+            )
+        }
     }
 
     /** A single quick-settings tile: icon on top, title, status line beneath.

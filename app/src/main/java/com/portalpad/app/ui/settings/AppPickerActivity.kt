@@ -16,6 +16,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowDropUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -28,7 +29,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -374,6 +377,42 @@ private fun AppPickerScreen(
         else -> "Manage dock (${selected.size}/$MAX_DOCK_ITEMS)"
     }
 
+    // Window-shrink IME detection + collapse state, HOISTED above the Scaffold
+    // so the top-bar Cancel and the pinned bottom "← Back" can collapse-first
+    // (SH device report: in the expanded search view those buttons left the
+    // page outright - the system BackHandler alone never saw them).
+    // KEYBOARD DETECTION BY WINDOW HEIGHT, not ime insets: this window is
+    // adjustResize, so it SHRINKS under the keyboard and its ime inset reads
+    // zero - the window's own height changing is the one signal that survives
+    // every insets mode.
+    var rootHeightPx by remember { mutableStateOf(0) }
+    var maxRootHeightPx by remember { mutableStateOf(0) }
+    val imeThresholdPx = with(androidx.compose.ui.platform.LocalDensity.current) {
+        120.dp.toPx()
+    }
+    val imeVisible = maxRootHeightPx > 0 &&
+        rootHeightPx < maxRootHeightPx - imeThresholdPx
+    val searchCollapsed = searchFocused && imeVisible
+    val pickerFocusManager = LocalFocusManager.current
+    val pickerKeyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    // Leave-or-collapse (SH): while the search keyboard is up, Cancel /
+    // "← Back" / system back all close the keyboard FIRST - which drops the
+    // list back to the normal full-page view (searchCollapsed derives from
+    // the window height, so the restore is automatic). Only the next press
+    // actually leaves the page.
+    val leaveOrCollapse: () -> Unit = {
+        if (searchCollapsed) {
+            pickerFocusManager.clearFocus()
+            pickerKeyboard?.hide()
+        } else {
+            onCancel()
+        }
+    }
+    androidx.activity.compose.BackHandler(enabled = searchCollapsed) {
+        pickerFocusManager.clearFocus()
+        pickerKeyboard?.hide()
+    }
+
     // Has the selection changed vs. what was docked when we opened? Done is
     // enabled on any change — including removing items down to zero (valid in
     // the manager model), which the old "non-empty" rule wrongly disallowed.
@@ -387,7 +426,7 @@ private fun AppPickerScreen(
             val cancel: @Composable () -> Unit = {
                 Text(
                     "Cancel", color = AbPrimaryBright,
-                    modifier = Modifier.clickable { onCancel() }.padding(12.dp),
+                    modifier = Modifier.clickable { leaveOrCollapse() }.padding(12.dp),
                 )
             }
             val barColors = TopAppBarDefaults.topAppBarColors(containerColor = AbBackground)
@@ -408,7 +447,7 @@ private fun AppPickerScreen(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { onCancel() }
+                            .clickable { leaveOrCollapse() }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                     Text(
@@ -463,7 +502,7 @@ private fun AppPickerScreen(
                     .clip(RoundedCornerShape(14.dp))
                     .background(AbSurfaceElevated)
                     .border(1.dp, AbAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .clickable { onCancel() }
+                    .clickable { leaveOrCollapse() }
                     .padding(vertical = 16.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -477,7 +516,28 @@ private fun AppPickerScreen(
         },
         containerColor = AbBackground,
     ) { padding ->
-        Column(Modifier.padding(padding).imePadding().padding(horizontal = 12.dp)) {
+        // (IME detection + searchCollapsed + focus/keyboard handles are
+        // hoisted above the Scaffold so the bars can collapse-first too.)
+        Column(
+            Modifier
+                .padding(padding)
+                .imePadding()
+                .padding(horizontal = 12.dp)
+                .onSizeChanged {
+                    rootHeightPx = it.height
+                    if (it.height > maxRootHeightPx) maxRootHeightPx = it.height
+                }
+                // Tap anywhere that is not a control: drop search focus and put
+                // the keyboard away (SH) - which also restores the top chrome.
+                // Child clickables consume their own taps first, so this only
+                // catches dead space.
+                .pointerInput(Unit) {
+                    detectTapGestures {
+                        pickerFocusManager.clearFocus()
+                        pickerKeyboard?.hide()
+                    }
+                },
+        ) {
             // Single-select pickers show the title IN the bar (aligned with Cancel);
             // multi-select keeps it on its own centered line here to avoid cramping.
             if (isMultiSelect) {
@@ -491,7 +551,11 @@ private fun AppPickerScreen(
                 )
             }
             // Quick reset to the default action, separate from the app list.
-            if (canReset) {
+            // Hidden while the SEARCH FIELD is focused (SH): the phone keyboard
+            // halves the window, and this whole section was crowding the list
+            // out of view; hiding it lets the results expand upward. It all
+            // returns when the keyboard goes away.
+            if (canReset && !searchCollapsed) {
                 val resetLabel = when {
                     target.startsWith("wheel:") -> "Clear this slot"
                     else -> "Reset to defaults"
@@ -575,36 +639,11 @@ private fun AppPickerScreen(
                 }
                 // Current assignment (Home/Back only — wheel slots just clear).
                 if (target == "home" || target == "back") {
-                val currentActionValue = when (target) {
-                    "home" -> homeActionState?.label ?: "Wallpaper (default)"
-                    "back" -> when (val b = backActionState) {
-                        is BackAction.Launch -> b.entry.label
-                        else -> "Back action (default)"
-                    }
-                    else -> ""
-                }
-                // Current-action strip: one edge-to-edge line with a hairline above
-                // and below — read-only status, so no fill/border (won't read as a
-                // tappable control). Faint-purple prefix + muted grey value at
-                // regular weight; a long value ellipsizes.
-                val actionLine = buildAnnotatedString {
-                    withStyle(SpanStyle(color = Color(0xFFB9A7E6))) { append("Current action: ") }
-                    withStyle(SpanStyle(color = AbOnSurfaceMuted)) { append(currentActionValue) }
-                }
-                Column(Modifier.fillMaxWidth()) {
-                    HorizontalDivider(color = AbOnSurfaceDim.copy(alpha = 0.3f), thickness = 0.5.dp)
-                    Text(
-                        actionLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 10.dp, horizontal = 12.dp),
-                    )
-                    HorizontalDivider(color = AbOnSurfaceDim.copy(alpha = 0.3f), thickness = 0.5.dp)
-                }
+                // Current-action line MOVED to sit directly above the
+                // Apps/Activities/Shortcuts tabs (SH, 2026-07-24 - see the tab
+                // row below). Its former TOP divider stays right here as the
+                // section separator; everything that followed shifts up.
+                HorizontalDivider(color = AbOnSurfaceDim.copy(alpha = 0.3f), thickness = 0.5.dp)
                 Spacer(Modifier.height(12.dp))
                 // Per-assignment launch mode — ALWAYS visible for the Home/Back
                 // pickers so the option and the fullscreen default are
@@ -726,7 +765,7 @@ private fun AppPickerScreen(
             // only when "Specific app" is selected in the launch dropdown. While
             // the search field is focused (keyboard up), the whole Launch
             // target / triggers section hides so the app list fills the screen.
-            if (target == "autolaunch" && !searchFocused) {
+            if (target == "autolaunch" && !searchCollapsed) {
                 // ── Group 1: Launch target (what opens) ──
                 Text(
                     "Launch target",
@@ -811,7 +850,7 @@ private fun AppPickerScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(AbSurfaceElevated)
-                                .border(1.dp, AbPrimaryBright.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                .border(1.dp, AbPrimaryDim, RoundedCornerShape(12.dp))
                                 .clickable { triggersExpanded = !triggersExpanded }
                                 .padding(horizontal = 16.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -857,8 +896,39 @@ private fun AppPickerScreen(
             // picking a specific app for autolaunch UNLESS the user has expanded
             // the Launch-triggers group (which reclaims the space). When the
             // search field is focused, always show the list (top section hides).
-            if (target != "autolaunch" || searchFocused || (autoLaunchPickingApp && !triggersExpanded)) {
+            if (target != "autolaunch" || searchCollapsed || (autoLaunchPickingApp && !triggersExpanded)) {
             Spacer(Modifier.height(12.dp))
+            // Current-action line, moved here from the top block (SH): reads as
+            // the status of the choice the tabs below are about to change. Its
+            // divider sits above it (the strip's former bottom line); the tabs'
+            // own divider below completes the sandwich. PINNED while searching
+            // (SH): when the keyboard expands the list upward, this stays the
+            // topmost row - and because the sandwich's bottom line IS the tabs'
+            // divider, both states show exactly one line above and one below.
+            if (target == "home" || target == "back") {
+                val currentActionValue = when (target) {
+                    "home" -> homeActionState?.label ?: "Wallpaper (default)"
+                    "back" -> when (val b = backActionState) {
+                        is BackAction.Launch -> b.entry.label
+                        else -> "Back action (default)"
+                    }
+                    else -> ""
+                }
+                HorizontalDivider(color = AbOnSurfaceDim.copy(alpha = 0.3f), thickness = 0.5.dp)
+                Text(
+                    buildAnnotatedString {
+                        withStyle(SpanStyle(color = Color(0xFFB9A7E6))) { append("Current action: ") }
+                        withStyle(SpanStyle(color = AbOnSurfaceMuted)) { append(currentActionValue) }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp, horizontal = 12.dp),
+                )
+            }
             HorizontalDivider(color = AbOnSurfaceDim.copy(alpha = 0.3f), thickness = 0.5.dp)
             TabRow(
                 selectedTabIndex = selectedTab,
@@ -1002,6 +1072,11 @@ private fun AppPickerScreen(
     if (showNewFolderDialog) {
         var folderName by remember { mutableStateOf(TextFieldValue("Folder")) }
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { showNewFolderDialog = false },
             title = { Text("New folder", color = AbOnSurface) },
             text = {
@@ -1183,50 +1258,51 @@ private fun ShortcutsSpikeTab(
 @Composable
 private fun PickerDropdown(current: String, options: List<String>, onSelect: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
-    var anchorWidthPx by remember { mutableStateOf(0) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .onSizeChanged { anchorWidthPx = it.width }
-                .clip(RoundedCornerShape(12.dp))
-                .background(AbSurfaceElevated)
-                .border(1.dp, AbPrimaryBright.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                .clickable { expanded = true }
-                .padding(horizontal = 16.dp, vertical = 13.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                current,
-                color = AbOnSurface,
-                fontWeight = FontWeight.Medium,
-                style = MaterialTheme.typography.bodyLarge,
-                maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(Icons.Default.ArrowDropDown, contentDescription = "Choose", tint = AbOnSurfaceMuted)
-        }
-        androidx.compose.material3.DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .background(AbSurfaceElevated)
-                .width(with(density) { anchorWidthPx.toDp() }),
-        ) {
-            options.forEach { opt ->
-                androidx.compose.material3.DropdownMenuItem(
-                    text = {
-                        Text(
-                            opt,
-                            color = if (opt == current) AbAccent else AbOnSurface,
-                            fontWeight = if (opt == current) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                    },
-                    onClick = { expanded = false; onSelect(opt) },
+    // Shared attached-dropdown scaffold (SH's app-wide dropdown language):
+    // menu glued below/above, chevron announces direction, width >= trigger.
+    com.portalpad.app.ui.common.AttachedDropdownBox(
+        expanded = expanded,
+        onDismiss = { expanded = false },
+        modifier = Modifier.fillMaxWidth(),
+        anchor = { opensUp ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(AbSurfaceElevated)
+                    .border(1.dp, AbPrimaryDim, RoundedCornerShape(12.dp))
+                    .clickable { expanded = true }
+                    .padding(horizontal = 16.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    current,
+                    color = AbOnSurface,
+                    fontWeight = FontWeight.Medium,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (opensUp) Icons.Filled.ArrowDropUp else Icons.Default.ArrowDropDown,
+                    contentDescription = "Choose",
+                    tint = AbOnSurfaceMuted,
                 )
             }
+        },
+    ) {
+        options.forEach { opt ->
+            androidx.compose.material3.DropdownMenuItem(
+                text = {
+                    Text(
+                        opt,
+                        color = if (opt == current) AbAccent else AbOnSurface,
+                        fontWeight = if (opt == current) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                },
+                onClick = { expanded = false; onSelect(opt) },
+            )
         }
     }
 }

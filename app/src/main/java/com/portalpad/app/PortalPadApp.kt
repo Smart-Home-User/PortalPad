@@ -334,6 +334,14 @@ class PortalPadApp : Application() {
 
     fun setExternalDisplayId(id: Int?) { _externalDisplayId.value = id }
 
+    /** Poke the a11y service to re-evaluate system-keyboard suppression. */
+    private fun refreshSoftKeyboardSuppression() {
+        runCatching {
+            com.portalpad.app.service.PortalPadAccessibilityService.instance
+                ?.refreshSoftKeyboardSuppression()
+        }
+    }
+
     /** Bumped when the snapshotter detects a MASS window death (LMK reclaim /
      *  crash wave) and holds the previous snapshot instead of overwriting it —
      *  the trackpad's "Restore last session?" offer re-arms on each bump so
@@ -647,16 +655,6 @@ class PortalPadApp : Application() {
             ).collectLatest { verboseHoverLog = it }
         }
 
-        // Mirror the IME-on-external pref so repinImePolicy() (called after every
-        // click and text key) reads a cached volatile instead of a blocking
-        // DataStore read per call.
-        appScope.launch {
-            prefs.bool(
-                com.portalpad.app.data.PreferencesRepository.Keys.IME_ON_EXTERNAL,
-                default = false,
-            ).collectLatest { injector.imeOnExternalEnabled = it }
-        }
-
         // Mirror the auto-open-relay pref too. It feeds repinImePolicy's matrix;
         // since the FALLBACK change the external display's IME policy is
         // FALLBACK_DISPLAY (phone) in phone-keyboard mode regardless of the
@@ -665,8 +663,65 @@ class PortalPadApp : Application() {
         appScope.launch {
             prefs.bool(
                 com.portalpad.app.data.PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD,
+                // TRUE = the typing page opens on a field tap (historical
+                // behavior, restored after the v1.5 native-first default left a
+                // field tap doing NOTHING). Must match the SettingsScreen toggle
+                // default and Reset.
                 default = true,
-            ).collectLatest { injector.autoOpenRelayEnabled = it }
+            ).collectLatest {
+                injector.autoOpenRelayEnabled = it
+                // This flag joined the system-keyboard suppression gate (the
+                // with-text-box modes suppress while the trackpad is foreground).
+                refreshSoftKeyboardSuppression()
+            }
+        }
+
+        // Mirror the on-display keyboard pref the same way. Read on the
+        // accessibility event path, which cannot suspend to query DataStore.
+        appScope.launch {
+            prefs.bool(
+                com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_ON_DISPLAY,
+                default = false,
+            ).collectLatest {
+                injector.portalPadKbOnDisplayEnabled = it
+                // Leaving on-display mode takes its keyboard down with it (SH):
+                // picking ANY other mode writes this pref false, and the
+                // keyboard must not outlive the mode that raised it. One site
+                // covers every writer - Settings picker, relay picker, future
+                // ones. Posted to main (dismiss removes a window's view); no-op
+                // when the keyboard isn't up.
+                if (!it) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        runCatching {
+                            com.portalpad.app.presentation.ExternalKeyboardProbe.dismiss()
+                        }
+                    }
+                }
+                refreshSoftKeyboardSuppression()
+            }
+        }
+        appScope.launch {
+            prefs.bool(
+                com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_FLOATING,
+                default = false,
+            ).collectLatest {
+                injector.portalPadKbFloatingEnabled = it
+                // Symmetric with on-display above: mode off -> its keyboard down.
+                if (!it) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        runCatching {
+                            com.portalpad.app.presentation.FloatingKeyboardOverlay.dismiss()
+                        }
+                    }
+                }
+                refreshSoftKeyboardSuppression()
+            }
+        }
+        // Third gate input for the system-keyboard suppression: display
+        // presence. Fires on connect AND disconnect, so unplugging always
+        // hands the phone keyboard back even if nothing else changes.
+        appScope.launch {
+            externalDisplayId.collect { refreshSoftKeyboardSuppression() }
         }
 
         // DeX-style close: closing a window also purges its Recents card.

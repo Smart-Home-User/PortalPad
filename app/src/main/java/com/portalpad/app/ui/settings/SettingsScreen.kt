@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowDropUp
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material.icons.filled.Tune
@@ -59,9 +60,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +83,8 @@ import com.portalpad.app.data.removeRecursive
 import androidx.datastore.preferences.core.edit
 import com.portalpad.app.data.InputMode
 import com.portalpad.app.data.PreferencesRepository
+import com.portalpad.app.ui.common.PageScrollChevrons
+import com.portalpad.app.ui.common.PageScrollbar
 import com.portalpad.app.shizuku.ShizukuManager
 import com.portalpad.app.ui.theme.*
 import kotlinx.coroutines.launch
@@ -105,6 +110,7 @@ fun SettingsScreen(
     onScheduleBackup: (dayOfWeek: Int, hour: Int) -> Unit,
     openToPrivilege: Boolean = false,
     openToSetup: Boolean = false,
+    openToControls: Boolean = false,
     onLaunchTrackpad: (() -> Unit)? = null,
 ) {
     val tabs = remember {
@@ -114,7 +120,8 @@ fun SettingsScreen(
             TabSpec("Controls", Icons.Default.Tune),
         )
     }
-    var selectedTab by remember { mutableIntStateOf(0) }
+    // Index 2 = Controls (see `tabs` above), where the keyboard section lives.
+    var selectedTab by remember { mutableIntStateOf(if (openToControls) 2 else 0) }
     val pickerCtx = androidx.compose.ui.platform.LocalContext.current
     // Top-level section switch shown as a small edge-to-edge strip above the
     // tab row: "Settings" (the Start/Workspace/Controls tabbed UI) vs
@@ -1444,7 +1451,7 @@ private fun PermissionsPage(scrollToTopSignal: Int = 0) {
                 onOpen = { openNotificationListenerSettings() },
                 isFirst = true)
             PermissionRow("Accessibility service",
-                "Required for auto-open: detects when you tap a text field on the glasses and opens the typing page automatically, showing the field's current text to edit. Without it, the typing page won't open on field taps.",
+                "Required for auto-open: detects when you tap a text field on the external display and opens the typing page automatically, showing the field's current text to edit. Without it, the typing page won't open on field taps.",
                 status = accessibilityStatus,
                 onOpen = { openIntent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS) })
             PermissionRow("Microphone",
@@ -2325,6 +2332,25 @@ private fun startRequirementsMet(context: android.content.Context): Boolean {
 }
 
 /**
+ * Bold the leading "Word:" lead-in of a description (SH): a short all-letter
+ * prefix ending in a colon ("Note:", "Default:") renders bold. Live value
+ * readouts ("Vol: 45%", the remote "Input:" pill) never route through here -
+ * only static description texts call this.
+ */
+private fun leadInBold(text: String): androidx.compose.ui.text.AnnotatedString =
+    androidx.compose.ui.text.buildAnnotatedString {
+        val i = text.indexOf(':')
+        if (i in 1..24 && text.take(i).all { it.isLetter() || it == ' ' }) {
+            withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(text.take(i + 1))
+            }
+            append(text.substring(i + 1))
+        } else {
+            append(text)
+        }
+    }
+
+/**
  * Focused setup checklist gating the service start. Native-scrolling page (via
  * TabBody), reached when the user taps Start Service while requirements aren't
  * met. Lists overlay + privilege status, asks whether the user wants media /
@@ -3059,7 +3085,7 @@ private fun StartSetupPage(
                 ) {
                     SetupAnswerIcon(accessibilityAnswer, accessibilityAnswer == "yes" && accessibilityEnabledNow)
                     Text(
-                        "Open the typing page automatically when you tap a text field on the glasses?",
+                        "Open the typing page automatically when you tap a text field on the external display?",
                         color = AbOnSurface,
                         fontWeight = FontWeight.SemiBold,
                         style = MaterialTheme.typography.bodyMedium,
@@ -3067,7 +3093,7 @@ private fun StartSetupPage(
                 }
                 Text(
                     "Required for auto-open. The PortalPad accessibility service " +
-                        "detects when you tap or open a text field on the glasses, so the " +
+                        "detects when you tap or open a text field on the external display, so the " +
                         "\"Type to external display\" page opens by itself — showing the " +
                         "field's current text to edit, no keyboard button needed. Choose " +
                         "No to skip auto-open; the typing page is still available manually " +
@@ -3092,13 +3118,23 @@ private fun StartSetupPage(
                 }
                 if (accessibilityAnswer == "yes") {
                     Spacer(Modifier.height(5.dp))
+                    // Restricted-settings helper (SH): fires when a "Tap to
+                    // enable" attempt FAILS its ~2.4s poll (Samsung's
+                    // restricted-settings gate silently swallowed the shell
+                    // write) - not on any wall-clock timer, so the "Android
+                    // blocked the automatic enable" copy is always literally
+                    // true when it appears. Resets once the service enables.
+                    var restrictedHelper by remember { mutableStateOf(false) }
+                    LaunchedEffect(accessibilityEnabledNow) {
+                        if (accessibilityEnabledNow) restrictedHelper = false
+                    }
                     SetupRequirementRow(
                         met = accessibilityEnabledNow,
                         title = "Enable PortalPad accessibility",
                         detail = if (accessibilityEnabledNow) "Status: Enabled" else "Status: Not enabled",
-                        actionLabel = if (privilegeReady) "Tap to enable" else "Open Accessibility",
+                        actionLabel = if (privilegeReady && !restrictedHelper) "Tap to enable" else "Open Accessibility",
                         onAction = {
-                            if (privilegeReady) {
+                            if (privilegeReady && !restrictedHelper) {
                                 // Root/Shizuku present: enable the service directly via a
                                 // read-modify-write of the secure list (append our component,
                                 // never overwrite other services) + accessibility_enabled.
@@ -3127,8 +3163,8 @@ private fun StartSetupPage(
                                     }
                                     // Poll for the OS to honor it (Samsung's restricted-
                                     // settings gate can silently reject a shell write);
-                                    // refresh the row each tick, and fall back to the
-                                    // Accessibility settings screen if it never takes.
+                                    // refresh the row each tick, and reveal the restricted-
+                                    // settings helper if it never takes.
                                     var enabled = false
                                     for (i in 0 until 6) {
                                         kotlinx.coroutines.delay(400)
@@ -3142,30 +3178,41 @@ private fun StartSetupPage(
                                         if (enabled) break
                                     }
                                     if (!enabled) {
-                                        openIntent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                        // No auto-bounce to the Accessibility screen (SH):
+                                        // show the steps in place; the user taps "Open
+                                        // Accessibility" themselves once they've read them.
+                                        restrictedHelper = true
                                     }
                                 }
                             } else {
                                 openIntent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
                             }
                         },
-                        extra = if (!accessibilityEnabledNow && !privilegeReady) {
+                        extra = if (!accessibilityEnabledNow && (!privilegeReady || restrictedHelper)) {
                             {
                                 Text(
                                     text = androidx.compose.ui.text.buildAnnotatedString {
                                         withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold)) { append("Note: ") }
                                         append(
-                                            "On some devices the switch is greyed out. Tap it once — " +
-                                                "Android then surfaces a 3-dot menu on PortalPad's App info page. " +
-                                                "Open that menu, choose \"Allow restricted settings,\" then return " +
-                                                "and enable PortalPad.",
+                                            if (restrictedHelper) {
+                                                "Android blocked the automatic enable (restricted settings). " +
+                                                    "Open Accessibility and tap PortalPad. If the switch is greyed " +
+                                                    "out, tap it once, then open PortalPad's App info page, choose " +
+                                                    "\"Allow restricted settings\" from the 3-dot menu, and come " +
+                                                    "back to enable PortalPad."
+                                            } else {
+                                                "On some devices the switch is greyed out. Tap it once — " +
+                                                    "Android then surfaces a 3-dot menu on PortalPad's App info page. " +
+                                                    "Open that menu, choose \"Allow restricted settings,\" then return " +
+                                                    "and enable PortalPad."
+                                            },
                                         )
                                     },
                                     color = AbDanger.copy(alpha = 0.9f),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    "App info",
+                                    "Open app info",
                                     color = AbPrimaryBright,
                                     fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.bodySmall,
@@ -3313,8 +3360,11 @@ private fun StartSetupPage(
                     drawContent()
                     val max = bodyScroll.maxValue
                     if (max > 0) {
-                        val trackTop = 8.dp.toPx()
-                        val trackBottom = size.height - 8.dp.toPx()
+                        // Clear the overlaid PageScrollChevrons (SH) - same
+                        // chevZone as every other page scrollbar.
+                        val chevZone = 26.dp.toPx()
+                        val trackTop = chevZone
+                        val trackBottom = size.height - chevZone
                         val trackH = (trackBottom - trackTop).coerceAtLeast(1f)
                         val viewport = size.height
                         val total = viewport + max
@@ -3332,6 +3382,7 @@ private fun StartSetupPage(
                     }
                 },
         )
+        PageScrollChevrons(bodyScroll)
         }
 
         // Continue — gated. Greyed/disabled until all requirements are met.
@@ -3654,6 +3705,11 @@ private fun StartTab(onEnableClick: () -> Unit, onGoToSystemTab: () -> Unit, onG
             }
         }
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { if (!startingShizuku) showShizukuLaunchPrompt = false },
             title = { Text(if (startingShizuku) "Starting Shizuku…" else "Shizuku is not running") },
             text = {
@@ -4220,6 +4276,11 @@ private fun DeviceTakeoverNote() {
 
                 if (showEnableDexConfirm) {
                     androidx.compose.material3.AlertDialog(
+                        modifier = Modifier.border(
+                            1.dp,
+                            com.portalpad.app.ui.theme.AbPrimaryDim,
+                            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                        ),
                         onDismissRequest = { showEnableDexConfirm = false },
                         title = { Text("Enable DeX?") },
                         text = {
@@ -4595,42 +4656,45 @@ private fun ButtonsTab(onPickHome: () -> Unit, onPickBack: () -> Unit, scrollToT
             val vibMs by prefs.vibrationMs.collectAsState(initial = 25)
             val vibLabel = vibOptions.firstOrNull { it.second == vibMs }?.first ?: "Medium"
             var vibExpanded by remember { mutableStateOf(false) }
-            Box(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AbSurfaceElevated)
-                        .clickable { vibExpanded = true }
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        vibLabel,
-                        color = AbOnSurface,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.ArrowDropDown,
-                        contentDescription = "Open vibration menu",
-                        tint = AbOnSurfaceMuted,
-                    )
-                }
-                DropdownMenu(
-                    expanded = vibExpanded,
-                    onDismissRequest = { vibExpanded = false },
-                    modifier = Modifier.background(AbSurfaceElevated),
-                ) {
-                    vibOptions.forEach { (label, ms) ->
-                        DropdownMenuItem(
-                            text = { Text(label, color = AbOnSurface) },
-                            onClick = {
-                                vibExpanded = false
-                                scope.launch { prefs.setVibrationMs(ms) }
-                            },
+            com.portalpad.app.ui.common.AttachedDropdownBox(
+                expanded = vibExpanded,
+                onDismiss = { vibExpanded = false },
+                modifier = Modifier.fillMaxWidth(),
+                anchor = { opensUp ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AbSurfaceElevated)
+                            .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                            .clickable { vibExpanded = true }
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            vibLabel,
+                            color = AbOnSurface,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                            else Icons.Filled.ArrowDropDown,
+                            contentDescription = "Open vibration menu",
+                            tint = AbOnSurfaceMuted,
                         )
                     }
+                },
+            ) {
+                vibOptions.forEachIndexed { i, (label, ms) ->
+                    if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                    DropdownMenuItem(
+                        text = { Text(label, color = AbOnSurface) },
+                        onClick = {
+                            vibExpanded = false
+                            scope.launch { prefs.setVibrationMs(ms) }
+                        },
+                    )
                 }
             }
         }
@@ -4647,35 +4711,40 @@ private fun ButtonsTab(onPickHome: () -> Unit, onPickBack: () -> Unit, scrollToT
             // 1) Whether the keyboard pill appears in the trackpad bottom bar.
             ToggleRowWithDesc(
                 label = "Show keyboard button",
-                desc = "Add a keyboard button to the trackpad bottom bar. Tapping it brings up the keyboard on whichever display you choose below.",
+                desc = "Add a keyboard button to the trackpad bottom bar. Tapping it brings up the keyboard you choose below.",
                 key = PreferencesRepository.Keys.SHOW_KEYBOARD,
                 default = true,
             )
-            // 2) WHERE the keyboard lives — the single either/or choice (drives
-            //    IME_ON_EXTERNAL). Replaces the old standalone on/off toggle.
+            // 2) WHICH keyboard a field tap produces — the single four-way choice.
+            //    Absorbed the old "Auto-open typing page on field tap" toggle: it
+            //    was a second control over one of these same four states, and its
+            //    off position had to be explained in terms of the other control.
             KeyboardDisplaySelector()
 
-            // 3) Auto-open the typing page when you tap a text field on the
-            //    glasses (phone-keyboard mode only). Detection uses Shizuku:
-            //    ActivityTaskManager gives the focused app's display reliably, so
-            //    this only fires for glasses fields — not the phone's own search
-            //    boxes (the flaw that made the earlier version unreliable).
-            val keyboardOnGlasses by app.prefs
-                .bool(PreferencesRepository.Keys.IME_ON_EXTERNAL, default = false)
-                .collectAsState(initial = false)
-            ToggleRowWithDesc(
-                label = "Auto-open typing page on field tap",
-                desc = "When the keyboard is set to the phone, tapping a text field on the glasses — or tapping something that opens one, like a search icon — automatically opens the \"Type to external display\" page on the phone, no need to press the keyboard button. Works for any field, including ones that won't pop the native keyboard (Chrome address bar, etc.). Requires the PortalPad accessibility service (below).",
-                requirement = Requirement.ROOT_OR_SHIZUKU,
-                key = PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD,
-                default = true,
-                enabled = !keyboardOnGlasses,
-                disabledNote = "Set the keyboard to the phone (above) to use this.",
-            )
+            // Sync-pause applies ONLY to Android keyboard (with text box) - it
+            // is the relay Android tab's debounced push (SH). Shown only while
+            // that mode is selected, so the slider can't read as a setting for
+            // keyboards it does not affect.
+            run {
+                val gOnExternal by prefs.bool(PreferencesRepository.Keys.IME_ON_EXTERNAL, default = false)
+                    .collectAsState(initial = false)
+                val gAutoOpen by prefs.bool(PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD, default = true)
+                    .collectAsState(initial = true)
+                val gAndroidTab by prefs.bool(PreferencesRepository.Keys.RELAY_OPENS_ON_ANDROID_TAB, default = false)
+                    .collectAsState(initial = false)
+                val gPpOnDisplay by prefs.bool(PreferencesRepository.Keys.PORTALPAD_KB_ON_DISPLAY, default = false)
+                    .collectAsState(initial = false)
+                val gPpFloating by prefs.bool(PreferencesRepository.Keys.PORTALPAD_KB_FLOATING, default = false)
+                    .collectAsState(initial = false)
+                val kbMode = com.portalpad.app.ui.common.KeyboardMode.of(
+                    gOnExternal, gAutoOpen, gAndroidTab, gPpOnDisplay, gPpFloating,
+                )
+                if (kbMode == com.portalpad.app.ui.common.KeyboardMode.TEXT_BOX) {
             val pauseFlush by prefs.int(PreferencesRepository.Keys.RELAY_PAUSE_FLUSH_MS, default = 600)
                 .collectAsState(initial = 600)
             Text(
-                "Android keyboard sync pause: ${pauseFlush} ms",
+                "Android keyboard sync pause: $pauseFlush ms" +
+                    if (pauseFlush == 600) "  (default)" else "",
                 color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodyMedium,
             )
             Text(
@@ -4690,12 +4759,18 @@ private fun ButtonsTab(onPickHome: () -> Unit, onPickBack: () -> Unit, scrollToT
                 valueRange = 450f..900f,
                 steps = 2,
             )
+                }
+            }
             // Accessibility is the detector for auto-open: it receives real focus/tap
             // events with the field's display id, and for fields that focus silently it
             // probes the focused node directly. When it's off, auto-open is unavailable
-            // (there's no fallback). Hidden in glasses mode (the toggle doesn't apply
-            // there). The status refreshes when the user returns from the settings screen.
-            if (!keyboardOnGlasses) {
+            // (there's no fallback). Hidden when the keyboard is set to appear on the
+            // external display, where nothing here applies. The status refreshes when
+            // the user returns from the settings screen.
+            val keyboardOnExternalDisplay by prefs
+                .bool(PreferencesRepository.Keys.IME_ON_EXTERNAL, default = false)
+                .collectAsState(initial = false)
+            if (!keyboardOnExternalDisplay) {
                 val a11yLifecycleOwner = LocalLifecycleOwner.current
                 var a11yTick by remember { mutableIntStateOf(0) }
                 DisposableEffect(a11yLifecycleOwner) {
@@ -4805,6 +4880,10 @@ private fun ButtonsTab(onPickHome: () -> Unit, onPickBack: () -> Unit, scrollToT
                         prefs.setBool(PreferencesRepository.Keys.SHOW_KEYBOARD, true)
                         prefs.setBool(PreferencesRepository.Keys.IME_ON_EXTERNAL, false)
                         prefs.setBool(PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD, true)
+                        // Together these three restore "Custom keyboard" in the
+                        // keyboard dropdown — they must be reset as a SET, or a
+                        // stale landing tab survives into a "default" state.
+                        prefs.setBool(PreferencesRepository.Keys.RELAY_OPENS_ON_ANDROID_TAB, false)
                     }
                 },
                 onCancel = { showResetConfirm = false },
@@ -4854,6 +4933,31 @@ private fun RequirementBadge(req: Requirement) {
  * The actual hide/show logic lives in PortalPadForegroundService; this is just the
  * controls.
  */
+/** One line of the external mouse guide: what you do, and what it does. Mirrors
+ *  the two-column shape of the Remote Gestures dialog so anyone who has read
+ *  that one recognises this immediately. */
+@Composable
+private fun GuideRow(gesture: String, action: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            gesture,
+            color = AbOnSurface,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            action,
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1.1f),
+        )
+    }
+}
+
 @Composable
 private fun ExternalMouseControls() {
     val app = PortalPadApp.instance
@@ -4862,122 +4966,825 @@ private fun ExternalMouseControls() {
 
     Text(
         "Use a physical mouse \u2014 Bluetooth or USB \u2014 to drive the cursor on your " +
-            "external display. Move, click, right-click, scroll, and drag to move or " +
-            "select. Works with the screen blanked via Extinguish.",
+            "external display. Works with the screen blanked via Extinguish.",
         color = AbOnSurfaceMuted,
         style = MaterialTheme.typography.bodyMedium,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
     )
 
-    // Enable + status. The toggle reflects the persisted opt-in (which also
-    // drives auto-resume on display/Bluetooth connect); enable()/disable() apply
-    // it immediately. Initial mirrors live state so an already-armed session reads
-    // correctly on open.
-    val mouseOn by app.prefs.bool(keys.EXT_MOUSE_ENABLED, false)
+    // Optimistic, per the standing rule (6th instance; see storedInputMode just
+    // below for the pattern's rationale). The tap flips the switch NOW; the
+    // stored flow reconciles it, so background arming/disarming still shows up.
+    val storedMouseOn by app.prefs.bool(keys.EXT_MOUSE_ENABLED, false)
         .collectAsState(initial = app.btMouse.running)
-    var status by remember { mutableStateOf(app.btMouse.lastStatus) }
-    val grab by app.prefs.bool(keys.EXT_MOUSE_GRAB, true).collectAsState(initial = true)
+    var mouseOn by remember { mutableStateOf(storedMouseOn) }
+    LaunchedEffect(storedMouseOn) { mouseOn = storedMouseOn }
+    // Live, not a snapshot. The background re-arm poller can arm the mouse many
+    // seconds after the display connects (a sleeping Bluetooth mouse takes that
+    // long to wake and enumerate), and the old local copy never saw it — the page
+    // sat on stale text until you pressed something, which made Reconnect look
+    // like the fix for a problem that had already resolved itself.
+    val status by app.btMouse.lastStatusFlow.collectAsState()
+    val searching by app.btMouse.searchingFlow.collectAsState()
+    val armed by app.btMouse.runningFlow.collectAsState()
+    // EXT_MOUSE_GRAB is no longer read here: grabbing folded into Enable
+    // (SH, 2026-07-24) - see BluetoothMouseController's collector.
+    // Whether an external display is attached at all. A flow, not a read of
+    // injector.displayId, because a composition-time snapshot would go stale the
+    // moment a display appeared and would repeat the exact staleness bug the
+    // status strip already had. Null means none attached.
+    val hasDisplay by app.externalDisplayId.collectAsState()
+    // Optimistic, for the same reason setInputModeNow() exists on the controller.
+    // Writing the pref goes through DataStore, which means a disk flush before the
+    // flow re-emits — so reading the flow directly made every mode-dependent thing
+    // on this page (the dropdown label, its checkmark, the description, and the
+    // whole Mouse/Remote slider block) wait on storage before it caught up with a
+    // tap that had already taken effect. The tap sets this; the flow only reconciles
+    // it, which keeps a failed or external write from leaving the UI lying.
+    val storedInputMode by app.prefs.int(keys.EXT_MOUSE_INPUT_MODE, 0).collectAsState(initial = 0)
+    var inputMode by remember { mutableIntStateOf(storedInputMode) }
+    LaunchedEffect(storedInputMode) { inputMode = storedInputMode }
+    val chosenDevice by app.prefs.string(keys.EXT_MOUSE_DEVICE, "").collectAsState(initial = "")
 
-    val statusLabel = when {
-        !mouseOn -> "Off"
-        status.startsWith("OK") ->
-            if (status.contains("grab=OK")) "Connected \u2014 pointer grabbed"
-            else "Connected \u2014 shared (grab off)"
-        else -> status
+    var devices by remember { mutableStateOf<List<String>>(emptyList()) }
+    var otherCount by remember { mutableIntStateOf(0) }
+    fun refreshDevices() {
+        val raw = runCatching { app.btMouse.listPointerDevices() }.getOrNull().orEmpty()
+        val names = mutableListOf<String>()
+        var others = 0
+        raw.lineSequence().forEach { line ->
+            val parts = line.split('\t')
+            if (parts.size < 2) return@forEach
+            if (parts[0] == "OTHER") others = parts[1].trim().toIntOrNull() ?: 0
+            else names += parts[1]
+        }
+        devices = names
+        otherCount = others
+    }
+    // Refresh on arm, not on a timer. listPointerDevices() spawns getevent as a
+    // process, so polling it would be real work repeated for a list that changes
+    // maybe once a session; keying it to the moment capture succeeds catches the
+    // one transition that actually matters.
+    LaunchedEffect(mouseOn, armed) { refreshDevices() }
+    // ...and on Bluetooth connect/disconnect broadcasts (SH: powering the mouse
+    // off left it listed until a manual Refresh). Event-driven - zero polling,
+    // zero battery cost while nothing changes. The delay gives the Bluetooth
+    // stack time to actually remove/add the input node, which lags the
+    // broadcast by a beat.
+    DisposableEffect(Unit) {
+        val filter = android.content.IntentFilter().apply {
+            addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context?, i: android.content.Intent?) {
+                // Twice, staggered: the input node's add/removal can lag the
+                // ACL broadcast by several seconds (the stack tears the node
+                // down on its own schedule), and one early refresh read the
+                // old list (SH: powered-off device still shown "sometimes").
+                scope.launch {
+                    kotlinx.coroutines.delay(1500)
+                    refreshDevices()
+                    kotlinx.coroutines.delay(4000)
+                    refreshDevices()
+                }
+            }
+        }
+        androidx.core.content.ContextCompat.registerReceiver(
+            app, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { runCatching { app.unregisterReceiver(receiver) } }
     }
 
+    // The captured device name, parsed once from the status string. Also tells the
+    // Device row whether anything is actually connected.
+    val connectedName = if (status.startsWith("OK")) {
+        status.substringAfter("name=", "").substringBefore(" grab=").trim()
+    } else {
+        ""
+    }
+    val isConnected = mouseOn && status.startsWith("OK")
+
+    // ── Enable | Input mode, two columns ────────────────────────────────
+    // The status used to hang under "Enable" as a subtitle, which forced this
+    // whole row full-width and left the Input dropdown oversized enough to flip
+    // its menu upward. Status now has its own strip below, so both controls are
+    // compact and the dropdown anchor is short.
     Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Top,
     ) {
         Column(Modifier.weight(1f)) {
             Text("Enable", color = AbOnSurface, style = MaterialTheme.typography.bodyLarge)
-            Text(statusLabel, color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodySmall)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = mouseOn,
-            onCheckedChange = { on ->
-                scope.launch { app.prefs.setBool(keys.EXT_MOUSE_ENABLED, on) }
-                status = if (on) app.btMouse.enable(grab) else { app.btMouse.disable(); "stopped" }
-            },
-        )
-    }
-
-    // Sensitivity
-    val sens by app.prefs.float(keys.EXT_MOUSE_SENSITIVITY, 2.5f).collectAsState(initial = 2.5f)
-    Text(
-        "Mouse sensitivity: ${"%.1f".format(sens)}\u00d7",
-        color = AbOnSurfaceMuted,
-        style = MaterialTheme.typography.bodyMedium,
-        modifier = Modifier.padding(horizontal = 8.dp),
-    )
-    Slider(
-        value = sens,
-        onValueChange = { v -> scope.launch { app.prefs.setFloat(keys.EXT_MOUSE_SENSITIVITY, v) } },
-        valueRange = 0.5f..6f,
-        colors = sliderColors(),
-        modifier = Modifier.padding(horizontal = 8.dp),
-    )
-
-    // Scroll speed
-    val scrollSpd by app.prefs.float(keys.EXT_MOUSE_SCROLL_SPEED, 1.0f).collectAsState(initial = 1.0f)
-    Text(
-        "Scroll speed: ${"%.2f".format(scrollSpd)}\u00d7",
-        color = AbOnSurfaceMuted,
-        style = MaterialTheme.typography.bodyMedium,
-        modifier = Modifier.padding(horizontal = 8.dp),
-    )
-    Slider(
-        value = scrollSpd,
-        onValueChange = { v -> scope.launch { app.prefs.setFloat(keys.EXT_MOUSE_SCROLL_SPEED, v) } },
-        valueRange = 0.25f..4f,
-        colors = sliderColors(),
-        modifier = Modifier.padding(horizontal = 8.dp),
-    )
-
-    // Reverse scroll direction
-    ToggleRowWithDesc(
-        label = "Reverse scroll direction",
-        desc = "Flip the wheel direction if your mouse scrolls the opposite way.",
-        key = keys.EXT_MOUSE_NATURAL_SCROLL,
-        default = false,
-    )
-
-    // Exclusive grab — re-applies immediately if the mouse is on.
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text("Exclusive grab", color = AbOnSurface, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                "Capture the mouse so only the external cursor moves. Turn off if your " +
-                    "device won't grab, or to keep using the mouse on the phone too.",
-                color = AbOnSurfaceMuted,
-                style = MaterialTheme.typography.bodySmall,
+            Spacer(Modifier.height(6.dp))
+            Switch(
+                checked = mouseOn,
+                onCheckedChange = { on ->
+                    // Repaint before the write lands (SH: the toggle lagged the
+                    // tap); the stored flow reconciles, so background arming
+                    // still shows up too, not just our own calls.
+                    mouseOn = on
+                    scope.launch { app.prefs.setBool(keys.EXT_MOUSE_ENABLED, on) }
+                    if (on) app.btMouse.enable(true) else app.btMouse.disable()
+                },
             )
         }
         Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = grab,
-            onCheckedChange = { on ->
-                scope.launch { app.prefs.setBool(keys.EXT_MOUSE_GRAB, on) }
-                if (mouseOn) status = app.btMouse.enable(on)
-            },
+        Column(Modifier.weight(1f)) {
+            Text("Input mode", color = AbOnSurface, style = MaterialTheme.typography.bodyLarge)
+            Spacer(Modifier.height(6.dp))
+            // AttachedDropdownBox (SH's app-wide dropdown language): menu glued
+            // below/above the trigger, chevron announces the direction, width
+            // never narrower than the trigger.
+            var inputExpanded by remember { mutableStateOf(false) }
+            com.portalpad.app.ui.common.AttachedDropdownBox(
+                expanded = inputExpanded,
+                onDismiss = { inputExpanded = false },
+                modifier = Modifier.fillMaxWidth(),
+                anchor = { opensUp ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AbSurfaceElevated)
+                            .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                            .clickable {
+                                PortalPadApp.instance.injector.buzz(longPress = false)
+                                inputExpanded = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (inputMode == 0) "Mouse" else "Remote",
+                            color = AbOnSurface,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                            else Icons.Filled.ArrowDropDown,
+                            contentDescription = "Open input mode menu",
+                            tint = AbOnSurfaceMuted,
+                        )
+                    }
+                },
+            ) {
+                listOf("Mouse", "Remote").forEachIndexed { index, label ->
+                    if (index > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    label,
+                                    color = if (index == inputMode) AbOnSurface else AbOnSurfaceMuted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (index == inputMode) {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = AbAccent)
+                                }
+                            }
+                        },
+                        onClick = {
+                            inputExpanded = false
+                            // Apply now, persist in the background. The pref
+                            // round-trip through disk is what made the flip lag.
+                            // All three lines matter: the first repaints, the
+                            // second changes behaviour, the third remembers.
+                            inputMode = index
+                            app.btMouse.setInputModeNow(index)
+                            scope.launch { app.prefs.setInt(keys.EXT_MOUSE_INPUT_MODE, index) }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    // ── Status strip, edge to edge ──────────────────────────────────────
+    // The ONLY place the grabbed device and grab result are shown. It used to be
+    // a subtitle under Enable, where a long device name would be cramped; its own
+    // full-width strip means the name never truncates, and a tinted background
+    // separates "what is happening" from the controls that choose it. Green when
+    // grabbed, muted otherwise, so state reads at a glance.
+    val statusText = when {
+        !mouseOn -> "Off"
+        // No display: say so regardless of what the last status string was.
+        // "no-display" only covers the unplug-while-captured path; a fresh app
+        // start leaves "idle", and unplugging while the re-arm poller was still
+        // hunting leaves a stale "ERR no-mouse-found" (the controller's
+        // onExternalDisplayGone returns early when nothing was captured). One
+        // display check catches every shape of the same situation.
+        hasDisplay == null -> "Waiting for external display"
+        // Set when the display went away and the capture was released. Says why
+        // nothing is happening instead of leaving a stale "Connected" on screen —
+        // and the settings stay editable, since you may well want to pick a device
+        // and mode before plugging the display in.
+        status == "no-display" -> "Waiting for external display"
+        // The re-arm poller is retrying. Worth saying out loud, because the usual
+        // cause is a sleeping Bluetooth mouse that only enumerates once it wakes —
+        // the logs showed 13-17 second gaps that resolved the instant the mouse
+        // was moved. Without this the page looks broken while it is working.
+        searching -> "Searching for mouse\u2026 move it to wake it"
+        status.startsWith("OK") -> {
+            val who = if (connectedName.isBlank()) "" else " \u2014 $connectedName"
+            when {
+                status.contains("grab=OK") -> "Connected$who"
+                status.contains("grab=skipped") -> "Connected$who (shared, grab off)"
+                else -> "Connected$who \u2014 grab refused (" +
+                    status.substringAfter("grab=", "").trim() + ")"
+            }
+        }
+        else -> status
+    }
+    val strip = if (isConnected) AbAccent.copy(alpha = 0.14f) else AbSurfaceElevated
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(strip)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isConnected) {
+            Icon(
+                Icons.Default.Check,
+                contentDescription = null,
+                tint = AbAccent,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            statusText,
+            color = if (isConnected) AbOnSurface else AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
         )
     }
 
-    // Reconnect — re-runs discovery (the device's event node can change).
-    androidx.compose.material3.TextButton(
-        onClick = { if (mouseOn) status = app.btMouse.enable(grab) },
-        modifier = Modifier.padding(horizontal = 4.dp),
+    // Reconnect, CENTERED directly under the status strip (SH, 2026-07-24 -
+    // moved up from the Device group): it is an action ABOUT the connection,
+    // so the strip that reports the problem and the button that fixes it read
+    // as one unit. It is the only pure action on the page, so it is the only
+    // thing that goes inactive - and the label says which of the two reasons
+    // applies rather than leaving a dimmed button with no explanation.
+    val canReconnect = mouseOn && hasDisplay != null
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        androidx.compose.material3.TextButton(
+            onClick = { if (canReconnect) app.btMouse.enable(true) },
+            enabled = canReconnect,
+        ) {
+            Text(
+                when {
+                    !mouseOn -> "Reconnect (enable first)"
+                    hasDisplay == null -> "Reconnect (needs external display)"
+                    else -> "Reconnect"
+                }
+            )
+        }
+    }
+
+    // Mode description, directly under the status strip. It explains the dropdown
+    // in the row above, so it belongs next to it rather than three controls later
+    // — reading order beats keeping the mode-dependent block strictly contiguous.
+    Text(
+        if (inputMode == 0) {
+            "Drives the cursor on the external display. Hold left and move to drag " +
+                "or resize a window; two-finger swipe left / right scrolls sideways."
+        } else {
+            "Turns the device into a remote. Best for TV-style apps: it does " +
+                "nothing in apps that do not support arrow-key navigation."
+        },
+        color = AbOnSurfaceMuted,
+        style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+    )
+
+    // ── Capture setup: same in both modes ───────────────────────────────
+    // Device, Refresh and Reconnect are grouped here BECAUSE
+    // they do not change with the input mode. Keeping them above the
+    // mode-dependent block means flipping Mouse/Remote only redraws the bottom of
+    // the page; these hold still.
+    Spacer(Modifier.height(6.dp))
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(if (mouseOn) "Reconnect" else "Reconnect (enable first)")
+        Text(
+            "Device",
+            color = AbOnSurface,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        // Beside the label with a small gap, not parked at the far edge (SH):
+        // the action reads as belonging to "Device" when it sits with it.
+        Spacer(Modifier.width(14.dp))
+        Text(
+            "Refresh",
+            color = AbPrimaryBright,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.clickable {
+                PortalPadApp.instance.injector.buzz(longPress = false)
+                refreshDevices()
+            }.padding(6.dp),
+        )
+        Spacer(Modifier.weight(1f))
+    }
+    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+        var devExpanded by remember { mutableStateOf(false) }
+        val missing = chosenDevice.isNotBlank() && chosenDevice !in devices
+        // Automatic reflects reality rather than always claiming "first found":
+        // it names the grabbed device when there is one and says "no device" when
+        // the list is empty, which is also the signal that a disconnect refreshed.
+        val autoLabel = when {
+            isConnected && connectedName.isNotBlank() -> "Automatic \u2014 $connectedName"
+            devices.isEmpty() -> "Automatic (no device)"
+            else -> "Automatic (first found)"
+        }
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = devExpanded,
+            onDismiss = { devExpanded = false },
+            modifier = Modifier.fillMaxWidth(),
+            anchor = { opensUp ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(AbSurfaceElevated)
+                .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                .clickable {
+                    PortalPadApp.instance.injector.buzz(longPress = false)
+                    refreshDevices()
+                    devExpanded = true
+                }
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                when {
+                    chosenDevice.isBlank() -> autoLabel
+                    missing -> "$chosenDevice (not connected)"
+                    else -> chosenDevice
+                },
+                color = if (missing) AbOnSurfaceMuted else AbOnSurface,
+                style = MaterialTheme.typography.bodyLarge,
+                // Ellipsis only on the COLLAPSED row: the name shares this line
+                // with the chevron, so a long one would otherwise push it off or
+                // wrap. Menu items below get the full width and can wrap freely.
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                else Icons.Filled.ArrowDropDown,
+                contentDescription = "Open device menu",
+                tint = AbOnSurfaceMuted,
+            )
+        }
+            },
+        ) {
+            // Automatic is a RULE; the entries below are specific devices. The
+            // separator and header make that difference visible instead of leaving
+            // one list where the first row means something different from the rest.
+            DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            autoLabel,
+                            color = if (chosenDevice.isBlank()) AbOnSurface else AbOnSurfaceMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (chosenDevice.isBlank()) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = AbAccent)
+                        }
+                    }
+                },
+                onClick = {
+                    devExpanded = false
+                    scope.launch { app.prefs.setString(keys.EXT_MOUSE_DEVICE, "") }
+                },
+            )
+            androidx.compose.material3.HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+            Text(
+                "Device list",
+                color = AbOnSurfaceMuted,
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                // DARKER than the menu body, not lighter. It previously used a
+                // surface colour a shade off the menu's own, so it vanished; a
+                // header has to sit visibly behind the rows it introduces.
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(AbBackground)
+                    .padding(vertical = 6.dp),
+            )
+            val entries = devices.map { it to it } +
+                (if (missing) listOf(chosenDevice to "$chosenDevice (not connected)") else emptyList())
+            if (entries.isEmpty()) {
+                Text(
+                    "None found",
+                    color = AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
+            entries.forEach { (value, label) ->
+                DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                label,
+                                color = if (value == chosenDevice) AbOnSurface else AbOnSurfaceMuted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (value == chosenDevice) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = AbAccent)
+                            }
+                        }
+                    },
+                    onClick = {
+                        devExpanded = false
+                        scope.launch { app.prefs.setString(keys.EXT_MOUSE_DEVICE, value) }
+                    },
+                )
+            }
+        }
+    }
+    if (devices.isEmpty()) {
+        Text(
+            if (otherCount > 0) {
+                "No pointer devices found. $otherCount other input device" +
+                    (if (otherCount == 1) "" else "s") +
+                    " present, none reporting as a pointer."
+            } else {
+                "No input devices found. Connect a mouse over Bluetooth or USB."
+            },
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+
+    // ── Mode-toggle button remap (SH feature, 2026-07-24) ───────────────
+    // One button per device flips mouse<->remote. Learn-by-press: the button
+    // opens an 8s window in the controller; the next extra button on the
+    // captured device becomes the mapping. Left/right/middle can never be
+    // captured (they travel in the button bitmask, not as key records).
+    val learnState by app.btMouse.learnStateFlow.collectAsState()
+    val toggleMapRaw by app.prefs.string(keys.EXT_MOUSE_MODE_TOGGLE_MAP, "")
+        .collectAsState(initial = "")
+    // Optimistic mirror, standing rule (7th instance).
+    val storedActivation by app.prefs.int(keys.EXT_MOUSE_TOGGLE_ACTIVATION, 0)
+        .collectAsState(initial = 0)
+    var activation by remember { mutableIntStateOf(storedActivation) }
+    LaunchedEffect(storedActivation) { activation = storedActivation }
+    val activationLabels = listOf("Tap", "Double tap", "Hold")
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
+        Text(
+            "Switch mode with a mouse button",
+            color = AbOnSurface,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Text(
+            "Map one button on your mouse to switch between mouse and remote. " +
+                "Works only while the external display is connected. If another " +
+                "app has remapped the same button, the two may conflict.",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(4.dp))
+        // Map button LEFT, activation-style dropdown RIGHT (SH layout).
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            // Countdown while listening (SH): says how long the window stays
+            // open before "No button seen". Ticks by polling the controller's
+            // deadline - the state flow only carries the phase changes.
+            var learnRemaining by remember { mutableIntStateOf(0) }
+            LaunchedEffect(learnState) {
+                if (learnState == "listening") {
+                    while (true) {
+                        learnRemaining = app.btMouse.learnRemainingSecs()
+                        if (learnRemaining <= 0) break
+                        kotlinx.coroutines.delay(200)
+                    }
+                }
+            }
+            androidx.compose.material3.TextButton(
+                onClick = { if (learnState != "listening") app.btMouse.startLearn() },
+                // Always tappable (SH): with no display connected the
+                // controller starts a temporary listen-only capture just for
+                // the window; a missing mouse surfaces as "No mouse found".
+                enabled = true,
+            ) {
+                Text(
+                    when (learnState) {
+                        "listening" -> "Press a button… $learnRemaining"
+                        "timeout" -> "No button seen"
+                        "no-device" -> "No mouse found"
+                        else -> "Map button"
+                    },
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            // Names the dropdown's ONE job (SH): it selects the gesture for the
+            // NEXT recording; every stored mapping stays active on its own
+            // gesture regardless of this selection.
+            Text(
+                "Gesture to map",
+                color = AbOnSurfaceMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.width(8.dp))
+            run {
+                var actExpanded by remember { mutableStateOf(false) }
+                com.portalpad.app.ui.common.AttachedDropdownBox(
+                    expanded = actExpanded,
+                    onDismiss = { actExpanded = false },
+                    anchor = { opensUp ->
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AbSurfaceElevated)
+                        .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                        .clickable { actExpanded = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        activationLabels[activation.coerceIn(0, 2)],
+                        color = AbOnSurface,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Icon(
+                        imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                        else Icons.Filled.ArrowDropDown,
+                        contentDescription = "Choose the gesture to map",
+                        tint = AbOnSurfaceMuted,
+                    )
+                }
+                    },
+                ) {
+                    activationLabels.forEachIndexed { i, label ->
+                        if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                        com.portalpad.app.ui.common.CompactMenuRow(
+                            label = label,
+                            selected = i == activation,
+                        ) {
+                            actExpanded = false
+                            activation = i
+                            scope.launch {
+                                app.prefs.setInt(keys.EXT_MOUSE_TOGGLE_ACTIVATION, i)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Firmware-gesture guidance, directly under the controls it explains
+        // (SH placement): the learn step adapts to whichever kind of button
+        // answers, this just tells the user to perform the real gesture.
+        Text(
+            leadInBold(
+                "Note: Your device decides which press sends each signal. A " +
+                "signal your device ties to one gesture, like double press, " +
+                "always needs that gesture to fire, no matter which option " +
+                "you record it under. A signal sent on a single tap follows " +
+                "the dropdown instead: record it under double tap and two " +
+                "quick taps will trigger it. If your device sends nothing " +
+                "for a gesture, such as hold on many devices, that gesture " +
+                    "cannot switch modes.",
+            ),
+            // Attention amber (SH): this is the paragraph that saves a
+            // confused mapping session, and muted grey buried it. Wording
+            // co-authored with SH (2026-07-24) from their device's actual
+            // asymmetry - keep the three rules: gesture-tied signals keep
+            // their gesture, tap signals follow the dropdown, absent signals
+            // cannot fire.
+            color = AbAccent,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        // Transient just-mapped strip - confirms WHAT was learned, then steps
+        // aside (the controller clears the state after a few seconds; the
+        // mapped-devices dropdown below is the durable record).
+        if (learnState?.startsWith("mapped") == true) {
+            val parts = learnState!!.split('\t')
+            Text(
+                "Mapped: ${parts.getOrElse(1) { "" }} · ${parts.getOrElse(2) { "" }}",
+                color = AbAccent,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AbAccent.copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+        // Mapped devices, collapsed into a dropdown (SH) - one row of page
+        // space however many devices are mapped. Custom attached-below popup
+        // so long lists scroll with a visible thumb. No device cap on
+        // purpose: one mapping per device, and a mapping can only be created
+        // from a device you physically captured - the list cannot outgrow
+        // the hardware you actually own.
+        val toggleEntries = com.portalpad.app.service.BluetoothMouseController
+            .decodeToggleMap(toggleMapRaw)
+        if (toggleEntries.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            run {
+                var mapExpanded by remember { mutableStateOf(false) }
+                com.portalpad.app.ui.common.AttachedDropdownBox(
+                    expanded = mapExpanded,
+                    onDismiss = { mapExpanded = false },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxMenuHeight = 240.dp,
+                    anchor = { opensUp ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AbSurfaceElevated)
+                        .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                        .clickable { mapExpanded = true }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Mapped devices (${toggleEntries.size})",
+                        color = AbOnSurface,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                        else Icons.Filled.ArrowDropDown,
+                        contentDescription = "Open mapped devices",
+                        tint = AbOnSurfaceMuted,
+                    )
+                }
+                    },
+                ) {
+                    run {
+                                toggleEntries.forEachIndexed { i, entry ->
+                                    if (i > 0)
+
+                                        androidx.compose.material3.HorizontalDivider(
+                                            color = AbPrimaryDim.copy(alpha = 0.5f),
+                                        )
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "${entry.device} · " +
+                                                com.portalpad.app.service
+                                                    .BluetoothMouseController
+                                                    .buttonLabel(entry.code) +
+                                                com.portalpad.app.service
+                                                    .BluetoothMouseController
+                                                    .gestureSuffix(entry.gesture),
+                                            color = AbOnSurface,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            "Clear",
+                                            color = AbPrimaryBright,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    app.btMouse.clearMapping(
+                                                        entry.device, entry.code,
+                                                    )
+                                                    if (toggleEntries.size <= 1) {
+                                                        mapExpanded = false
+                                                    }
+                                                }
+                                                .padding(6.dp),
+                                        )
+                                    }
+                                }
+                    }
+                }
+            }
+        }
+    }
+
+    // The "Exclusive grab" toggle that lived here was REMOVED (SH, 2026-07-24):
+    // a setting whose correct value is always on is a bug with a checkbox.
+    // Enable now always grabs; the pref stays registered for revert.
+    // Reconnect also moved out of this group - it lives centered under the
+    // status strip now (same SH pass), beside the state it acts on.
+
+    // ── Mode behaviour: everything below changes with the input mode ─────
+    androidx.compose.material3.HorizontalDivider(
+        color = AbPrimaryDim.copy(alpha = 0.4f),
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+    )
+
+    // Guide table — Remote only. Mouse mode's two non-obvious bindings are folded
+    // into the description above instead, since the rest of a mouse is a mouse.
+    if (inputMode == 1) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Remote gestures",
+            color = AbAccent,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+        // The latch stated ONCE, in plain words, above the table. It used to be
+        // spread across three rows as "keeps going" and "scrubbing", which made
+        // the reader assemble the idea themselves — and "scrubbing" is an editing
+        // term, not something to put in front of someone choosing a mouse mode.
+        Text(
+            "Rewind and fast-forward keep running until you tap to stop.",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+        Spacer(Modifier.height(4.dp))
+        GuideRow("Swipe", "up / down / left / right = D-pad arrows")
+        GuideRow("Tap, or left click", "OK / select, or stop rewind and fast-forward")
+        GuideRow("Hold, or hold left click", "Back")
+        GuideRow("Two-finger swipe left / right", "rewind / fast-forward")
+        GuideRow("Two-finger swipe the opposite way", "switch between rewind and fast-forward")
+        GuideRow("Two-finger swipe up", "Home")
+        GuideRow("Two-finger tap, or right click", "play / pause")
+        GuideRow("Two-finger hold, or hold right click", "Stop")
+    }
+
+    Spacer(Modifier.height(12.dp))
+    if (inputMode == 0) {
+        val sens by app.prefs.float(keys.EXT_MOUSE_SENSITIVITY, 2.5f).collectAsState(initial = 2.5f)
+        Text(
+            "Mouse sensitivity: ${"%.1f".format(sens)}\u00d7",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        Slider(
+            value = sens,
+            onValueChange = { v -> scope.launch { app.prefs.setFloat(keys.EXT_MOUSE_SENSITIVITY, v) } },
+            valueRange = 0.5f..6f,
+            colors = sliderColors(),
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+
+        Spacer(Modifier.height(8.dp))
+        val scrollSpd by app.prefs.float(keys.EXT_MOUSE_SCROLL_SPEED, 1.0f).collectAsState(initial = 1.0f)
+        Text(
+            "Scroll speed: ${"%.2f".format(scrollSpd)}\u00d7",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        Slider(
+            value = scrollSpd,
+            onValueChange = { v -> scope.launch { app.prefs.setFloat(keys.EXT_MOUSE_SCROLL_SPEED, v) } },
+            valueRange = 0.25f..4f,
+            colors = sliderColors(),
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+
+        ToggleRowWithDesc(
+            label = "Reverse scroll direction",
+            desc = "Flip the wheel direction if your mouse scrolls the opposite way.",
+            key = keys.EXT_MOUSE_NATURAL_SCROLL,
+            default = false,
+        )
+    } else {
+        val swipe by app.prefs.int(keys.EXT_MOUSE_SWIPE_DISTANCE, 60).collectAsState(initial = 60)
+        Text(
+            "Swipe distance: $swipe",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        Text(
+            "How far to swipe before an arrow fires. Lower is more sensitive.",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        Slider(
+            value = swipe.toFloat(),
+            onValueChange = { v -> scope.launch { app.prefs.setInt(keys.EXT_MOUSE_SWIPE_DISTANCE, v.toInt()) } },
+            valueRange = 20f..150f,
+            colors = sliderColors(),
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        ToggleRowWithDesc(
+            label = "Reverse seek direction",
+            desc = "Flip which way a two-finger swipe rewinds or fast-forwards, if " +
+                "yours is backwards.",
+            key = keys.EXT_MOUSE_REVERSE_SEEK,
+            default = true,
+        )
     }
 }
 
@@ -5119,7 +5926,7 @@ private fun ToggleRowWithDesc(
                 )
             }
             Text(
-                "Default: ${if (default) "On" else "Off"}",
+                leadInBold("Default: ${if (default) "On" else "Off"}"),
                 color = AbOnSurfaceDim,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -5145,8 +5952,17 @@ private fun ToggleRowWithDesc(
     if (confirmMessage != null) {
         pendingValue?.let { pv ->
             androidx.compose.material3.AlertDialog(
+                modifier = Modifier.border(
+                    1.dp,
+                    com.portalpad.app.ui.theme.AbPrimaryDim,
+                    androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                ),
                 onDismissRequest = { pendingValue = null },
-                title = { Text(if (pv) "Turn on desktop windows?" else "Turn off desktop windows?") },
+                // Generic: the title used to hardcode "desktop windows", which was the
+                // only caller. That caller is now DisplayModeSelector with its own
+                // dialog, so this path has NO users - left in place rather than
+                // deleted, but it must not name a specific setting any more.
+                title = { Text(label) },
                 text = { Text(confirmMessage, color = AbOnSurfaceMuted) },
                 confirmButton = {
                     androidx.compose.material3.TextButton(onClick = {
@@ -5165,72 +5981,211 @@ private fun ToggleRowWithDesc(
 }
 
 /**
- * Segmented selector for WHERE the keyboard appears — the single either/or choice
- * that the two booleans (pill on/off lives elsewhere; this drives IME_ON_EXTERNAL)
- * used to express awkwardly. true = glasses (LOCAL IME on the external display),
- * false = phone (the relay page). Shows a heading so the user knows it's a choice
- * with more than one option, plus an explanation of the selected mode.
+ * Theater vs desktop as one named choice, replacing a toggle whose off state had
+ * no name at all.
+ *
+ * The naming is the point, not the control. "Enable desktop windows" could only
+ * describe half of what this setting does, so the other half had to be referred to
+ * as "off" everywhere it came up. Both modes now have a name that can be said out
+ * loud, which is what lets the external display's top bar and the trackpad's window
+ * wheel talk about them too.
+ *
+ * Shaped like the external mouse Input mode dropdown on purpose: two binary pickers
+ * in the same app should not be a switch in one place and a menu in the other.
+ *
+ * Optimistic from the moment Continue is pressed, like the input mode picker.
+ * An earlier version of this reasoned that the confirm dialog made that wrong. It
+ * only makes it wrong BEFORE the dialog is answered: nothing may look changed while
+ * the question is still on screen. Once the user confirms, the decision is made,
+ * and making the page wait on a DataStore flush to repaint is the same lag in a
+ * later place.
+ */
+@Composable
+private fun DisplayModeSelector() {
+    val app = PortalPadApp.instance
+    val scope = rememberCoroutineScope()
+    // The flow reconciles; the confirm button sets. Reading the flow directly left
+    // the collapsed label, the menu checkmark and the mode description all waiting
+    // on a disk write after the change had already been agreed to.
+    val storedDesktop by app.prefs.bool(PreferencesRepository.Keys.DESKTOP_MODE_ENABLED, false)
+        .collectAsState(initial = false)
+    var desktop by remember { mutableStateOf(storedDesktop) }
+    LaunchedEffect(storedDesktop) { desktop = storedDesktop }
+    var expanded by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Boolean?>(null) }
+    var anchorWidth by remember { mutableStateOf(0) }
+    val density = LocalDensity.current
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text("Display mode", color = AbOnSurface, style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.height(6.dp))
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = expanded,
+            onDismiss = { expanded = false },
+            modifier = Modifier.fillMaxWidth(),
+            anchor = { opensUp ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(AbSurfaceElevated)
+                    .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                    .clickable {
+                        PortalPadApp.instance.injector.buzz(longPress = false)
+                        expanded = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Same icons the external display's top bar and the arrange wheel
+                // use, so the mode has one picture everywhere it is named.
+                Icon(
+                    painter = androidx.compose.ui.res.painterResource(
+                        if (desktop) com.portalpad.app.R.drawable.ic_mode_desktop
+                        else com.portalpad.app.R.drawable.ic_mode_theater,
+                    ),
+                    contentDescription = null,
+                    tint = AbOnSurface,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (desktop) "Desktop mode" else "Theater mode",
+                    color = AbOnSurface,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                    else Icons.Filled.ArrowDropDown,
+                    contentDescription = "Open display mode menu",
+                    tint = AbOnSurfaceMuted,
+                )
+            }
+            },
+        ) {
+                listOf(false to "Theater mode", true to "Desktop mode").forEach { (value, label) ->
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    painter = androidx.compose.ui.res.painterResource(
+                                        if (value) com.portalpad.app.R.drawable.ic_mode_desktop
+                                        else com.portalpad.app.R.drawable.ic_mode_theater,
+                                    ),
+                                    contentDescription = null,
+                                    tint = if (value == desktop) AbOnSurface else AbOnSurfaceMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    label,
+                                    color = if (value == desktop) AbOnSurface else AbOnSurfaceMuted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (value == desktop) {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = AbAccent)
+                                }
+                            }
+                        },
+                        onClick = {
+                            expanded = false
+                            // Only prompt on an actual change. Reselecting the current
+                            // mode should not offer to close all your windows.
+                            if (value != desktop) pending = value
+                        },
+                    )
+                }
+            }
+        Spacer(Modifier.height(6.dp))
+        // No per-mode description here. The section header describes BOTH modes as
+        // bullets, so a swapping text under the dropdown would say the same thing
+        // twice and jump on every switch. SH asked for the bulleted layout.
+        Text(
+            leadInBold("Default: Theater mode"),
+            color = AbOnSurfaceDim,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        RequirementBadge(Requirement.ROOT_OR_SHIZUKU)
+    }
+    pending?.let { pv ->
+        androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
+            onDismissRequest = { pending = null },
+            title = { Text(if (pv) "Switch to desktop mode?" else "Switch to theater mode?") },
+            text = {
+                Column {
+                    // WHAT the target mode is, before what switching costs (SH):
+                    // same sentence in all three switch popups (workspace / top
+                    // bar / arrange wheel) so the modes have one voice.
+                    Text(
+                        if (pv) {
+                            "Desktop mode opens apps as movable, resizable windows on the external display."
+                        } else {
+                            "Theater mode shows one app at a time, filling the external display."
+                        },
+                        color = AbOnSurface,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "This closes anything open on the external display. Reopen apps from " +
+                            "the dock afterward.",
+                        color = AbOnSurfaceMuted,
+                    )
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    // Repaint, then persist. Every mode-dependent thing on this page
+                    // reads [desktop], so this one assignment updates all of them.
+                    desktop = pv
+                    scope.launch {
+                        app.prefs.setBool(PreferencesRepository.Keys.DESKTOP_MODE_ENABLED, pv)
+                    }
+                    pending = null
+                }) { Text("Continue") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { pending = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Settings' view of the keyboard choice. The control itself lives in
+ * [com.portalpad.app.ui.common.KeyboardModeDropdown] so this page and the typing
+ * page cannot drift apart in wording or behavior.
  */
 @Composable
 private fun KeyboardDisplaySelector() {
-    val app = PortalPadApp.instance
-    val scope = rememberCoroutineScope()
-    val onExternal by app.prefs.bool(PreferencesRepository.Keys.IME_ON_EXTERNAL, default = false)
-        .collectAsState(initial = false)
-    val selectedIndex = if (onExternal) 0 else 1
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(
-            "Choose your preferred keyboard display",
+            "Choose your preferred keyboard",
             color = AbOnSurface,
             style = MaterialTheme.typography.bodyLarge,
         )
         Text(
-            "Where the keyboard appears when you tap a text field or the keyboard button.",
+            "Which keyboard you get when you tap a text field on the external display.",
             color = AbOnSurfaceMuted,
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.size(8.dp))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(AbSurfaceElevated),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            listOf("On the glasses", "On the phone").forEachIndexed { idx, label ->
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (idx == selectedIndex) AbPrimary else Color.Transparent)
-                        .clickable {
-                            scope.launch {
-                                app.prefs.setBool(
-                                    PreferencesRepository.Keys.IME_ON_EXTERNAL,
-                                    idx == 0,
-                                )
-                            }
-                        }
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        label,
-                        color = if (idx == selectedIndex) AbOnSurface else AbOnSurfaceMuted,
-                        fontWeight = if (idx == selectedIndex) FontWeight.SemiBold else FontWeight.Normal,
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.size(6.dp))
-        Text(
-            if (onExternal)
-                "Glasses (recommended): the keyboard appears on the external display next to the focused app — tap a text field there and type directly. Cross-display dropdowns stay open."
-            else
-                "Phone: tapping the keyboard button (or focusing a field, if auto-open is on) opens a text box on the phone that you type into; what you type is forwarded to the focused app on the glasses.",
-            color = AbOnSurfaceMuted,
-            style = MaterialTheme.typography.bodySmall,
-        )
+        // Notes describe the SELECTED mode, so the picker has to report it back.
+        var shown by remember { mutableIntStateOf(com.portalpad.app.ui.common.KeyboardMode.CUSTOM) }
+        com.portalpad.app.ui.common.KeyboardModeDropdown(onSelectionShown = { shown = it })
+        Spacer(Modifier.size(10.dp))
+        // showReliability = false (SH, 2026-07-24): the family band above
+        // already makes the reliability claim; the per-mode line said it twice.
+        com.portalpad.app.ui.common.KeyboardModeNotes(shown, showReliability = false)
         RequirementBadge(Requirement.ROOT_OR_SHIZUKU)
     }
 }
@@ -5243,6 +6198,49 @@ private fun KeyboardDisplaySelector() {
  * pref keys — one source of truth) filtered to the active mode, plus a back
  * button that returns to the interface the user came from.
  */
+/**
+ * Which DEVICE you are configuring, not which mode is active.
+ *
+ * Named deliberately: "Air Mouse | External mouse" would echo a word from the
+ * top-level Air Mouse / Trackpad / Remote switcher a short scroll away, and that
+ * one really does mean pick-one. These two devices drive the display at the same
+ * time, so pick-one framing would be wrong on top of being ambiguous.
+ */
+@Composable
+private fun DeviceTabRow(selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(50))
+            .background(AbSurfaceElevated)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        listOf("This device", "External mouse").forEachIndexed { index, label ->
+            val on = index == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (on) AbPrimary else androidx.compose.ui.graphics.Color.Transparent)
+                    .clickable {
+                        PortalPadApp.instance.injector.buzz(longPress = false)
+                        onSelect(index)
+                    }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = if (on) AbBackground else AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ControlsSubpage(
     isAirMouse: Boolean,
@@ -5256,6 +6254,7 @@ fun ControlsSubpage(
             .fillMaxSize()
             .background(AbBackground),
     ) {
+        PageScrollChevrons(scrollState)
         // Scrollable content. Bottom padding leaves room for the pinned Back
         // button so the last setting isn't hidden behind it. A thin scrollbar
         // is painted on the right while there's overflow.
@@ -5266,11 +6265,17 @@ fun ControlsSubpage(
                     drawContent()
                     val max = scrollState.maxValue
                     if (max > 0) {
+                        // Reserve a zone at each end so the thumb stops clear of
+                        // the overlaid PageScrollChevrons instead of sliding
+                        // under them (SH).
+                        val chevZone = 26.dp.toPx()
                         val viewH = size.height
                         val total = viewH + max
-                        val thumbH = (viewH * (viewH / total)).coerceAtLeast(40f)
-                        val track = viewH - thumbH
-                        val y = track * (scrollState.value.toFloat() / max)
+                        val trackTop = chevZone
+                        val trackBottom = size.height - chevZone
+                        val trackH = (trackBottom - trackTop).coerceAtLeast(1f)
+                        val thumbH = (trackH * (viewH / total)).coerceIn(28.dp.toPx(), trackH)
+                        val y = trackTop + (trackH - thumbH) * (scrollState.value.toFloat() / max)
                         drawRoundRect(
                             color = AbOnSurfaceMuted.copy(alpha = 0.5f),
                             topLeft = androidx.compose.ui.geometry.Offset(size.width - 6f, y),
@@ -5290,6 +6295,35 @@ fun ControlsSubpage(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
             )
+
+            // Split by DEVICE, not by mode. "Air Mouse | External mouse" would sit
+            // a few hundred px below the top-level Air Mouse / Trackpad / Remote
+            // switcher, which genuinely does mean pick-one, and would repeat one of
+            // its words — two segmented controls meaning different things. These
+            // two devices also work at the same time, so pick-one framing would be
+            // wrong as well as confusing.
+            var deviceTab by remember { mutableIntStateOf(0) }
+            DeviceTabRow(
+                selected = deviceTab,
+                onSelect = { deviceTab = it },
+            )
+
+            if (deviceTab == 1) {
+                SectionCard(title = "External mouse (Beta)") {
+                    Text(
+                        "Settings for a physical mouse connected over Bluetooth or USB. " +
+                            "It drives the cursor on the external display alongside this " +
+                            "phone's surface, so both work at once.",
+                        color = AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    // The SAME composable the Settings page renders, not a copy.
+                    // Two hand-maintained copies of one set of preferences drift,
+                    // and the one you are not looking at is always the stale one.
+                    ExternalMouseControls()
+                }
+                return@Column
+            }
 
             if (isAirMouse) {
                 SectionCard(title = "Air Mouse") {
@@ -5591,6 +6625,8 @@ fun DisplaySubpage(onBack: () -> Unit) {
             .fillMaxSize()
             .background(AbBackground),
     ) {
+        PageScrollChevrons(scrollState)
+        PageScrollbar(scrollState)
         Column(
             Modifier
                 .fillMaxSize()
@@ -5627,7 +6663,7 @@ fun DisplaySubpage(onBack: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "Trade-off: color tuning, screen size, Side Mode and the performance overlay's FPS stats aren't available in this mode.\nTurn OFF for full color and all display controls.",
+                    "Trade-off: color tuning and the performance overlay's FPS stats aren't available in this mode. Screen size and Side Mode work in both modes.\nTurn OFF for color tuning and the full performance overlay.",
                     color = AbOnSurfaceDim,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -5749,59 +6785,51 @@ fun DisplaySubpage(onBack: () -> Unit) {
                 val currentLabel = options.firstOrNull { it.first == currentValue }?.second
                     ?: "Auto (Detected)"
                 var expanded by remember { mutableStateOf(false) }
-                var anchorWidthPx by remember { mutableIntStateOf(0) }
-                val density = androidx.compose.ui.platform.LocalDensity.current
-                // Plain Row + DropdownMenu (the codebase's robust pattern; the
-                // ExposedDropdownMenu* APIs are fiddly across material3 versions).
-                // The menu is given the anchor's measured width so it lines up
-                // under the box instead of opening as a narrow detached popup.
-                Box(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .onSizeChanged { anchorWidthPx = it.width }
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(AbSurfaceElevated)
-                            .border(1.dp, AbOnSurfaceDim.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                            .clickable { expanded = true }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            currentLabel,
-                            color = AbOnSurface,
-                            fontWeight = FontWeight.Medium,
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            Icons.Default.ArrowDropDown,
-                            contentDescription = "Choose aspect ratio",
-                            tint = AbOnSurfaceMuted,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = expanded,
-                        onDismissRequest = { expanded = false },
-                        modifier = Modifier
-                            .background(AbSurfaceElevated)
-                            .width(with(density) { anchorWidthPx.toDp() }),
-                    ) {
-                        options.forEach { (value, label) ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        label,
-                                        color = if (value == currentValue) AbAccent else AbOnSurface,
-                                        fontWeight = if (value == currentValue) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                },
-                                onClick = {
-                                    expanded = false
-                                    scope.launch { app.prefs.setAspectRatio(value) }
-                                },
+                com.portalpad.app.ui.common.AttachedDropdownBox(
+                    expanded = expanded,
+                    onDismiss = { expanded = false },
+                    modifier = Modifier.fillMaxWidth(),
+                    anchor = { opensUp ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(AbSurfaceElevated)
+                                .border(1.dp, AbPrimaryDim, RoundedCornerShape(12.dp))
+                                .clickable { expanded = true }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                currentLabel,
+                                color = AbOnSurface,
+                                fontWeight = FontWeight.Medium,
+                                style = MaterialTheme.typography.bodyLarge,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                if (opensUp) Icons.Filled.ArrowDropUp else Icons.Default.ArrowDropDown,
+                                contentDescription = "Choose aspect ratio",
+                                tint = AbOnSurfaceMuted,
                             )
                         }
+                    },
+                ) {
+                    options.forEachIndexed { i, (value, label) ->
+                        if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    label,
+                                    color = if (value == currentValue) AbAccent else AbOnSurface,
+                                    fontWeight = if (value == currentValue) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = {
+                                expanded = false
+                                scope.launch { app.prefs.setAspectRatio(value) }
+                            },
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -5812,7 +6840,10 @@ fun DisplaySubpage(onBack: () -> Unit) {
                 )
             }
 
-            SectionCard(title = "Screen size", disabled = app.prefs.panelSystemMirror.collectAsState(initial = false).value) {
+            // No longer greyed under system mirror: since the 2026-07-23 projection
+            // spike, screen size has a second engine there (compositor display
+            // projection, DRM-safe) - the GL quad still serves the overlay path.
+            SectionCard(title = "Screen size") {
                 val connected = externalDisplayId != null || physicalExternalDisplayId != null
                 val sizeAlpha = if (connected) 1f else 0.4f
                 val sizeValue = screenSizePct.toFloat().coerceIn(50f, 100f)
@@ -5877,7 +6908,8 @@ fun DisplaySubpage(onBack: () -> Unit) {
                     com.portalpad.app.data.SideCorner.BL -> "bottom-left"
                     com.portalpad.app.data.SideCorner.BR -> "bottom-right"
                 }
-                SectionCard(title = "Side Mode", disabled = app.prefs.panelSystemMirror.collectAsState(initial = false).value) {
+                // Un-greyed with Screen size above - same second engine.
+                SectionCard(title = "Side Mode") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -5990,6 +7022,15 @@ fun DisplaySubpage(onBack: () -> Unit) {
             // re-applied on reconnect. Greyed/disabled when the pipeline is off.
             run {
                 val gpuOn by app.prefs.gpuColorPipeline.collectAsState(initial = true)
+                val mirrorOn by app.prefs.panelSystemMirror.collectAsState(initial = false)
+                // Color tuning needs the GL shader. Unlike screen size (which got a
+                // second engine via setDisplayProjection), the display-token COLOR
+                // transform is NOT reachable on this ROM: setDisplayColorTransform
+                // throws NoSuchMethod at every signature, and Samsung exposes only
+                // LAYER-level setColorTransform, not a display-token one (proven by
+                // SH's 2026-07-23 method dump). So tuning is GPU-pipeline-only, and
+                // the card greys under system mirror exactly as before.
+                val tuningActive = gpuOn && !mirrorOn
                 val savedTuning by app.prefs.colorTuning.collectAsState(initial = "")
                 val initial = remember(savedTuning) { com.portalpad.app.presentation.GlColorRenderer.parseValues(savedTuning) }
                 // 14 values: 0 brightness,1 contrast,2 saturation,3 temp,4 tint,
@@ -6017,11 +7058,11 @@ fun DisplaySubpage(onBack: () -> Unit) {
                         status = out
                     }
                 }
-                fun maybeLive() { if (live && gpuOn) { apply(); persist() } }
+                fun maybeLive() { if (live && tuningActive) { apply(); persist() } }
 
-                SectionCard(title = "Color tuning", disabled = app.prefs.panelSystemMirror.collectAsState(initial = false).value) {
+                SectionCard(title = "Color tuning", disabled = mirrorOn) {
                     Text(
-                        "Tunes the external display color (not the phone), via a GPU color pass. Settings are saved and re-applied automatically when you reconnect the external display.",
+                        "Tunes the external display color (not the phone), via a GPU color pass. Not available while System mirror is on. Settings are saved and re-applied automatically when you reconnect the external display.",
                         color = AbOnSurfaceMuted,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -6301,57 +7342,51 @@ private fun PerformanceOverlaySection(
             )
             val currentCornerLabel = corners.firstOrNull { it.first == corner }?.second ?: "Top-right"
             var cornerMenuOpen by remember { mutableStateOf(false) }
-            var cornerAnchorWidthPx by remember { mutableIntStateOf(0) }
-            val cornerDensity = androidx.compose.ui.platform.LocalDensity.current
-            // Plain Row + DropdownMenu (the codebase's robust pattern; see the aspect-
-            // ratio selector above). Menu uses the anchor's measured width so it lines up.
-            Box(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .onSizeChanged { cornerAnchorWidthPx = it.width }
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(AbSurfaceElevated)
-                        .border(1.dp, AbOnSurfaceDim.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                        .clickable { cornerMenuOpen = true }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        currentCornerLabel,
-                        color = AbOnSurface,
-                        fontWeight = FontWeight.Medium,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        Icons.Default.ArrowDropDown,
-                        contentDescription = "Choose overlay position",
-                        tint = AbOnSurfaceMuted,
-                    )
-                }
-                DropdownMenu(
-                    expanded = cornerMenuOpen,
-                    onDismissRequest = { cornerMenuOpen = false },
-                    modifier = Modifier
-                        .background(AbSurfaceElevated)
-                        .width(with(cornerDensity) { cornerAnchorWidthPx.toDp() }),
-                ) {
-                    corners.forEach { (value, label) ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    label,
-                                    color = if (value == corner) AbPrimaryBright else AbOnSurface,
-                                    fontWeight = if (value == corner) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            },
-                            onClick = {
-                                cornerMenuOpen = false
-                                scope.launch { app.prefs.setString(PreferencesRepository.Keys.HUD_CORNER, value) }
-                            },
+            com.portalpad.app.ui.common.AttachedDropdownBox(
+                expanded = cornerMenuOpen,
+                onDismiss = { cornerMenuOpen = false },
+                modifier = Modifier.fillMaxWidth(),
+                anchor = { opensUp ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(AbSurfaceElevated)
+                            .border(1.dp, AbPrimaryDim, RoundedCornerShape(12.dp))
+                            .clickable { cornerMenuOpen = true }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            currentCornerLabel,
+                            color = AbOnSurface,
+                            fontWeight = FontWeight.Medium,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            if (opensUp) Icons.Filled.ArrowDropUp else Icons.Default.ArrowDropDown,
+                            contentDescription = "Choose overlay position",
+                            tint = AbOnSurfaceMuted,
                         )
                     }
+                },
+            ) {
+                corners.forEachIndexed { i, (value, label) ->
+                    if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                label,
+                                color = if (value == corner) AbPrimaryBright else AbOnSurface,
+                                fontWeight = if (value == corner) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        },
+                        onClick = {
+                            cornerMenuOpen = false
+                            scope.launch { app.prefs.setString(PreferencesRepository.Keys.HUD_CORNER, value) }
+                        },
+                    )
                 }
             }
             Text("Show", color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodySmall)
@@ -6428,7 +7463,7 @@ private fun SpeedSlider(
                 Text(label, color = AbOnSurface, style = MaterialTheme.typography.bodyLarge)
                 Text(desc, color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodySmall)
                 Text(
-                    String.format("Default: %.1f×", default),
+                    leadInBold(String.format("Default: %.1f×", default)),
                     color = AbOnSurfaceDim,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -6554,21 +7589,40 @@ private fun WorkspaceTab(
             Icon(Icons.Default.ChevronRight, contentDescription = "Open home backdrop picker", tint = AbOnSurfaceMuted)
         }
 
-        SectionCard(title = "Desktop windows (beta)", tightSpacing = true) {
+        SectionCard(title = "Display mode (beta)", tightSpacing = true) {
+            // One bullet per mode, both always visible, replacing a paragraph plus a
+            // swapping per-mode text under the dropdown. Both modes on screen at
+            // once is what lets you compare before choosing; the dynamic text could
+            // only describe the mode you had already picked.
+            // No "Requires Shizuku or Root" in prose: RequirementBadge below the
+            // dropdown says it in the pill styling the rest of the page uses.
             Text(
-                "Open apps in resizable, movable windows on the external display, with a taskbar at the bottom and window controls at the top edge — a Samsung DeX-style desktop. Requires Shizuku or Root. Experimental: some apps may not behave well in windowed mode.",
+                // Dim, one step below the bullets (SH's call): this line is a
+                // lead-in, the bullets are the content, and same-color meant the
+                // eye had no reason to land on the bullets first.
+                "How apps fill the external display.",
+                color = AbOnSurfaceDim, style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                text = androidx.compose.ui.text.buildAnnotatedString {
+                    append("• ")
+                    withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold)) { append("Theater mode") }
+                    append(": one app at a time, filling the display. Best for video and reading.")
+                },
                 color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodyMedium,
             )
-            ToggleRowWithDesc(
-                label = "Enable desktop windows",
-                desc = "Turns on freeform windowing, the bottom taskbar, and the top window-control bar (minimize, arrange evenly, maximize, restore, close). Move the cursor to the top edge to reveal window controls.",
-                key = PreferencesRepository.Keys.DESKTOP_MODE_ENABLED,
-                default = false,
-                requirement = Requirement.ROOT_OR_SHIZUKU,
-                confirmMessage = "This closes any open windows on the external display. " +
-                    "Reopen apps from the dock afterward — they'll open as windows when " +
-                    "desktop windows is on.",
+            Text(
+                text = androidx.compose.ui.text.buildAnnotatedString {
+                    append("• ")
+                    withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold)) { append("Desktop mode") }
+                    append(
+                        ": apps open in resizable, movable windows with a taskbar at the " +
+                            "bottom and window controls at the top edge.",
+                    )
+                },
+                color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodyMedium,
             )
+            DisplayModeSelector()
             Text(
                 text = androidx.compose.ui.text.buildAnnotatedString {
                     withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold)) { append("Note:") }
@@ -6579,7 +7633,7 @@ private fun WorkspaceTab(
             )
             ToggleRowWithDesc(
                 label = "Open dock apps in a window",
-                desc = "When desktop windows is on, tapping a dock app opens it as a freeform window instead of fullscreen.",
+                desc = "In desktop mode, tapping a dock app opens it as a window instead of filling the display.",
                 key = PreferencesRepository.Keys.DOCK_OPENS_FREEFORM,
                 default = true,
             )
@@ -6745,6 +7799,8 @@ private fun DockCustomizationPage(onBack: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize().background(AbBackground)) {
+        PageScrollChevrons(scrollState)
+        PageScrollbar(scrollState)
         Column(
             Modifier
                 .fillMaxSize()
@@ -6780,12 +7836,12 @@ private fun DockCustomizationPage(onBack: () -> Unit) {
                 )
                 ToggleRowWithDesc(
                     label = "Always show dock on wallpaper",
-                    desc = "When desktop windows is on and nothing is open (wallpaper " +
+                    desc = "In desktop mode, when nothing is open (wallpaper " +
                         "showing), keep the dock pinned instead of auto-hiding — so you " +
                         "don't have to summon it to launch your first app. The moment a " +
                         "window opens, the dock returns to the auto-hide timer above. " +
                         "Minimized windows still count as wallpaper. Only applies in " +
-                        "desktop windows mode.",
+                        "desktop mode.",
                     key = PreferencesRepository.Keys.ALWAYS_SHOW_DOCK_ON_WALLPAPER,
                     default = true,
                 )
@@ -6973,6 +8029,8 @@ private fun TopBarCustomizationPage(onBack: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize().background(AbBackground)) {
+        PageScrollChevrons(scrollState)
+        PageScrollbar(scrollState)
         Column(
             Modifier
                 .fillMaxSize()
@@ -7156,6 +8214,8 @@ private fun FolderWindowCustomizationPage(onBack: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize().background(AbBackground)) {
+        PageScrollChevrons(scrollState)
+        PageScrollbar(scrollState)
         Column(
             Modifier
                 .fillMaxSize()
@@ -7638,42 +8698,45 @@ private fun DisplayTab() {
             }
             val orientation by orientationFlow.collectAsState(initial = OrientationLock.DEFAULT)
             var expanded by remember { mutableStateOf(false) }
-            Box(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AbSurfaceElevated)
-                        .clickable { expanded = true }
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        OrientationLock.labelFor(orientation),
-                        color = AbOnSurface,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.ArrowDropDown,
-                        contentDescription = "Open orientation menu",
-                        tint = AbOnSurfaceMuted,
-                    )
-                }
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                    modifier = Modifier.background(AbSurfaceElevated),
-                ) {
-                    OrientationLock.OPTIONS.forEach { (value, label) ->
-                        DropdownMenuItem(
-                            text = { Text(label, color = AbOnSurface) },
-                            onClick = {
-                                expanded = false
-                                scope.launch { prefs.setString(PreferencesRepository.Keys.FORCE_ORIENTATION, value) }
-                            },
+            com.portalpad.app.ui.common.AttachedDropdownBox(
+                expanded = expanded,
+                onDismiss = { expanded = false },
+                modifier = Modifier.fillMaxWidth(),
+                anchor = { opensUp ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AbSurfaceElevated)
+                            .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                            .clickable { expanded = true }
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            OrientationLock.labelFor(orientation),
+                            color = AbOnSurface,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                            else Icons.Filled.ArrowDropDown,
+                            contentDescription = "Open orientation menu",
+                            tint = AbOnSurfaceMuted,
                         )
                     }
+                },
+            ) {
+                OrientationLock.OPTIONS.forEachIndexed { i, (value, label) ->
+                    if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                    DropdownMenuItem(
+                        text = { Text(label, color = AbOnSurface) },
+                        onClick = {
+                            expanded = false
+                            scope.launch { prefs.setString(PreferencesRepository.Keys.FORCE_ORIENTATION, value) }
+                        },
+                    )
                 }
             }
             Text(
@@ -7987,6 +9050,11 @@ private fun SystemTab(
             } else null
 
             androidx.compose.material3.AlertDialog(
+                modifier = Modifier.border(
+                    1.dp,
+                    com.portalpad.app.ui.theme.AbPrimaryDim,
+                    androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                ),
                 onDismissRequest = { notReadyPopup = null },
                 title = { Text(title) },
                 text = { Text(msg) },
@@ -8383,8 +9451,11 @@ private fun TabBody(
                     drawContent()
                     val max = scrollState.maxValue
                     if (max > 0) {
-                        val trackTop = 8.dp.toPx()
-                        val trackBottom = size.height - 8.dp.toPx()
+                        // Reserve a zone per end so the thumb stops clear of the
+                        // overlaid PageScrollChevrons (SH).
+                        val chevZone = 26.dp.toPx()
+                        val trackTop = chevZone
+                        val trackBottom = size.height - chevZone
                         val trackH = (trackBottom - trackTop).coerceAtLeast(1f)
                         val viewport = size.height
                         // Thumb height proportional to visible/total; clamped to a
@@ -8404,6 +9475,7 @@ private fun TabBody(
                     }
                 },
         )
+        PageScrollChevrons(scrollState)
     }
 }
 
@@ -8481,6 +9553,7 @@ private fun WidgetOverlayCustomizationPage(onBack: () -> Unit) {
     val woScrollState = rememberScrollState()
     val woThumbColor = AbOnSurfaceMuted.copy(alpha = 0.5f)
     Box(Modifier.fillMaxSize().background(AbBackground)) {
+        PageScrollChevrons(woScrollState)
         Column(
             Modifier
                 .fillMaxSize()
@@ -8546,36 +9619,43 @@ private fun WidgetOverlayCustomizationPage(onBack: () -> Unit) {
                         Text("Sort by", color = AbOnSurfaceMuted,
                             style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.width(6.dp))
-                        Box {
-                            Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(AbSurfaceElevated)
-                                    .clickable { sortMenuOpen = true }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(if (sortAlpha) "Alphabetically" else "Last added",
-                                    color = AbPrimaryBright)
-                                Icon(
-                                    Icons.Default.ArrowDropDown,
-                                    contentDescription = null,
-                                    tint = AbPrimaryBright,
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = sortMenuOpen,
-                                onDismissRequest = { sortMenuOpen = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Last added") },
-                                    onClick = { sortAlpha = false; sortMenuOpen = false },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Alphabetically") },
-                                    onClick = { sortAlpha = true; sortMenuOpen = false },
-                                )
-                            }
+                        com.portalpad.app.ui.common.AttachedDropdownBox(
+                            expanded = sortMenuOpen,
+                            onDismiss = { sortMenuOpen = false },
+                            anchor = { opensUp ->
+                                Row(
+                                    Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AbSurfaceElevated)
+                                        .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
+                                        .clickable { sortMenuOpen = true }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(if (sortAlpha) "Alphabetically" else "Last added",
+                                        color = AbPrimaryBright)
+                                    Icon(
+                                        if (opensUp) Icons.Filled.ArrowDropUp
+                                        else Icons.Default.ArrowDropDown,
+                                        contentDescription = null,
+                                        tint = AbPrimaryBright,
+                                    )
+                                }
+                            },
+                        ) {
+                            com.portalpad.app.ui.common.CompactMenuRow(
+                                label = "Last added",
+                                selected = !sortAlpha,
+                                selectedColor = AbPrimaryBright,
+                                normalColor = AbOnSurface,
+                            ) { sortAlpha = false; sortMenuOpen = false }
+                            HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                            com.portalpad.app.ui.common.CompactMenuRow(
+                                label = "Alphabetically",
+                                selected = sortAlpha,
+                                selectedColor = AbPrimaryBright,
+                                normalColor = AbOnSurface,
+                            ) { sortAlpha = true; sortMenuOpen = false }
                         }
                     }
                     // ── App-group accordion (same model as the pickers): app
@@ -8757,8 +9837,9 @@ private fun WidgetOverlayCustomizationPage(onBack: () -> Unit) {
                     drawContent()
                     val max = woScrollState.maxValue
                     if (max > 0) {
-                        val trackTop = 8.dp.toPx()
-                        val trackBottom = size.height - 8.dp.toPx()
+                        val chevZone = 26.dp.toPx()  // clear the overlaid chevrons (SH)
+                        val trackTop = chevZone
+                        val trackBottom = size.height - chevZone
                         val trackH = (trackBottom - trackTop).coerceAtLeast(1f)
                         val viewport = size.height
                         val total = viewport + max
@@ -9273,6 +10354,11 @@ private fun ResetConfirmDialog(
     onCancel: () -> Unit,
 ) {
     androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = onCancel,
         title = { Text(title, color = AbOnSurface) },
         text = { Text(message, color = AbOnSurfaceMuted) },
@@ -9298,49 +10384,52 @@ private fun <T> LabeledDropdown(
     contentDescription: String = "Choose",
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var anchorWidthPx by remember { mutableIntStateOf(0) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
     val currentLabel = options.firstOrNull { it.first == current }?.second ?: ""
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .onSizeChanged { anchorWidthPx = it.width }
-                .clip(RoundedCornerShape(12.dp))
-                .background(AbSurfaceElevated)
-                .border(1.dp, AbOnSurfaceDim.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                .clickable { expanded = true }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                currentLabel,
-                color = AbOnSurface,
-                fontWeight = FontWeight.Medium,
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(Icons.Default.ArrowDropDown, contentDescription = contentDescription, tint = AbOnSurfaceMuted)
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .background(AbSurfaceElevated)
-                .width(with(density) { anchorWidthPx.toDp() }),
-        ) {
-            options.forEach { (value, label) ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            label,
-                            color = if (value == current) AbAccent else AbOnSurface,
-                            fontWeight = if (value == current) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                    },
-                    onClick = { expanded = false; onSelect(value) },
+    // Shared attached scaffold (SH's app-wide dropdown language). This ONE
+    // helper carries the Dock / top bar / folder window / widget overlay
+    // customization dropdowns, so migrating it converts them all.
+    com.portalpad.app.ui.common.AttachedDropdownBox(
+        expanded = expanded,
+        onDismiss = { expanded = false },
+        modifier = Modifier.fillMaxWidth(),
+        anchor = { opensUp ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(AbSurfaceElevated)
+                    .border(1.dp, AbPrimaryDim, RoundedCornerShape(12.dp))
+                    .clickable { expanded = true }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    currentLabel,
+                    color = AbOnSurface,
+                    fontWeight = FontWeight.Medium,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (opensUp) Icons.Filled.ArrowDropUp else Icons.Default.ArrowDropDown,
+                    contentDescription = contentDescription,
+                    tint = AbOnSurfaceMuted,
                 )
             }
+        },
+    ) {
+        options.forEachIndexed { i, (value, label) ->
+            if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        label,
+                        color = if (value == current) AbAccent else AbOnSurface,
+                        fontWeight = if (value == current) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                },
+                onClick = { expanded = false; onSelect(value) },
+            )
         }
     }
 }
@@ -9574,12 +10663,17 @@ private fun GestureActionRow(
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier.width(110.dp),
         )
-        Box(Modifier.weight(1f)) {
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = expanded,
+            onDismiss = { expanded = false },
+            modifier = Modifier.weight(1f),
+            anchor = { opensUp ->
             Row(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(AbSurfaceElevated)
+                    .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
                     .clickable { expanded = true }
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -9602,17 +10696,15 @@ private fun GestureActionRow(
                     )
                 }
                 Icon(
-                    Icons.Filled.ArrowDropDown,
+                    if (opensUp) Icons.Filled.ArrowDropUp else Icons.Filled.ArrowDropDown,
                     contentDescription = "Choose action",
                     tint = AbOnSurfaceMuted,
                 )
             }
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-                modifier = Modifier.background(AbSurfaceElevated),
-            ) {
-                com.portalpad.app.data.GestureAction.entries.forEach { action ->
+            },
+        ) {
+                com.portalpad.app.data.GestureAction.entries.forEachIndexed { gi, action ->
+                    if (gi > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -9633,6 +10725,7 @@ private fun GestureActionRow(
                         },
                     )
                 }
+                HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
                 // Widget Overlay: FIRST-CLASS item. It technically existed
                 // behind "Launch app…" → app picker → Widget Overlay row, but
                 // that's undiscoverable (field report: "u didnt add widget
@@ -9666,7 +10759,6 @@ private fun GestureActionRow(
                     )
                 }
             }
-        }
     }
 }
 
@@ -9988,25 +11080,22 @@ private fun AccessModeSelector(
     onSelect: (AccessMode) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var anchorWidthPx by remember { mutableIntStateOf(0) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
     val label = when (accessMode) {
         AccessMode.NONE -> "None"
         AccessMode.SHIZUKU -> "Shizuku"
         AccessMode.ROOT -> "Root"
     }
-    Box(Modifier.fillMaxWidth()) {
-        // Tappable selector row styled like a dropdown trigger. We avoid
-        // ExposedDropdownMenuBox / ExposedDropdownMenu because availability of
-        // those across material3 versions is fiddly; a plain Row + DropdownMenu
-        // is robust and looks the same. The menu is given the anchor's measured
-        // width so it lines up under the button instead of opening narrow.
+    com.portalpad.app.ui.common.AttachedDropdownBox(
+        expanded = expanded,
+        onDismiss = { expanded = false },
+        modifier = Modifier.fillMaxWidth(),
+        anchor = { opensUp ->
         Row(
             Modifier
                 .fillMaxWidth()
-                .onSizeChanged { anchorWidthPx = it.width }
                 .clip(RoundedCornerShape(10.dp))
                 .background(AbSurfaceElevated)
+                .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp))
                 .clickable { expanded = true }
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -10018,18 +11107,14 @@ private fun AccessModeSelector(
                 modifier = Modifier.weight(1f),
             )
             Icon(
-                imageVector = Icons.Filled.ArrowDropDown,
+                imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                else Icons.Filled.ArrowDropDown,
                 contentDescription = "Open privilege source menu",
                 tint = AbOnSurfaceMuted,
             )
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .background(AbSurfaceElevated)
-                .width(with(density) { anchorWidthPx.toDp() }),
-        ) {
+        },
+    ) {
             DropdownMenuItem(
                 text = {
                     Column {
@@ -10077,7 +11162,6 @@ private fun AccessModeSelector(
                 },
                 onClick = { expanded = false; onSelect(AccessMode.ROOT) },
             )
-        }
     }
 }
 
@@ -10120,6 +11204,11 @@ private fun FactoryResetRow() {
 
     if (showConfirm) {
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { showConfirm = false },
             containerColor = AbSurfaceElevated,
             title = { Text("Reset everything?", color = AbOnSurface) },

@@ -1,6 +1,7 @@
 package com.portalpad.app.ui.common
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -204,6 +205,11 @@ internal fun ShizukuControlDialog(onDismiss: () -> Unit) {
     val hasKey = savedKey.isNotBlank()
 
     AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = onDismiss,
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
         dismissButton = {

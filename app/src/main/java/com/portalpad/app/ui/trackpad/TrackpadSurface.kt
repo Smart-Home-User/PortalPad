@@ -566,6 +566,23 @@ private class GestureRecognizer(
     // flood of zero-motion hover events when the finger is steady.
     private val motionEpsilonPx = 0.5f * densityScale
 
+    // ── Streaming hold (SH: hold-to-scrub the keyboard's seek buttons) ──
+    // The release-time classification below is UNTOUCHED; this is a PARALLEL
+    // notifier: onLongPressStart fires at the hold threshold while the finger
+    // is still down and stationary, onLongPressEnd on lift / gesture change.
+    // Sinks that don't care implement them as no-ops (they all did until now).
+    private val holdHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var holdStreamActive = false
+    private var holdToken = 0
+
+    private fun endHoldStream() {
+        holdToken++
+        if (holdStreamActive) {
+            holdStreamActive = false
+            sink.onLongPressEnd()
+        }
+    }
+
     fun onPointerEvent(changes: List<PointerInputChange>, surfaceWidthPx: Float = 0f) {
         surfaceWidth = surfaceWidthPx
         val pressed = changes.filter { it.pressed }
@@ -580,6 +597,7 @@ private class GestureRecognizer(
         // would work). That was the long-standing "left click on trackpad doesn't
         // work" bug.
         if (lastPointerCount == 1 && count == 0) {
+            endHoldStream()
             val now = System.currentTimeMillis()
             val held = now - pressedAt
             // If a double-tap-drag was active, end it (release the button) and
@@ -693,6 +711,7 @@ private class GestureRecognizer(
         // eventual lift isn't misclassified as a tap), and skip this frame;
         // normal 1-finger tracking resumes next frame from the new anchor.
         if (lastPointerCount >= 2) {
+            endHoldStream()
             lastSingleX = p.position.x
             lastSingleY = p.position.y
             pressStartX = p.position.x
@@ -714,6 +733,22 @@ private class GestureRecognizer(
             lastSingleY = p.position.y
             didMoveBeyondSlop = false
             movedEarly = false
+            // Arm the streaming-hold check: fires once at the threshold if the
+            // finger is still down and hasn't slid.
+            holdToken++
+            val tok = holdToken
+            holdHandler.postDelayed({
+                val stationary = kotlin.math.hypot(
+                    lastSingleX - pressStartX,
+                    lastSingleY - pressStartY,
+                ) <= longPressSlopPx
+                if (holdToken == tok && pressedAt > 0 && stationary &&
+                    !didMoveBeyondSlop && !dragActive
+                ) {
+                    holdStreamActive = true
+                    sink.onLongPressStart()
+                }
+            }, longPressThresholdMs + 30)
             // On a resize edge OR caption strip the drag is unambiguous — a brief
             // hold engages it below (border shows / window sticks) with no 24px move.
             pressOnEdge = sink.isOnResizeEdge()

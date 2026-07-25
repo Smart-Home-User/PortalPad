@@ -221,6 +221,11 @@ fun ExtinguishPowerButton(
     // Install dialog — shown when Extinguish package isn't present.
     if (extinguishMissing) {
         AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { extinguishMissing = false },
             title = { Text("Extinguish required") },
             text = {

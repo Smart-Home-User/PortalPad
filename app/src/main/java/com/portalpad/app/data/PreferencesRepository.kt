@@ -159,13 +159,64 @@ class PreferencesRepository(private val context: Context) {
          */
         val IME_ON_EXTERNAL = booleanPreferencesKey("ime_on_external")
         /**
-         * When true: while in phone-as-keyboard mode (IME_ON_EXTERNAL off), poll
-         * for a focused text field on the external display and auto-open the relay
-         * page when one appears. Default OFF: in phone mode the native Android
-         * keyboard already appears on its own (FALLBACK policy), and this relay is
-         * a separate path that races it. Opt in only to use the relay instead.
+         * When true (DEFAULT): while in phone-as-keyboard mode (IME_ON_EXTERNAL
+         * off), tapping a text field on the external display opens the relay
+         * ("Type to external display") page.
+         *
+         * When false, the same tap instead runs the NATIVE path: focus the field
+         * by accessibility node so the app itself asks for the IME, then verify
+         * with isImeShown() and fall back to the relay page if no keyboard came
+         * up. Native works because phone mode pins the external display's IME
+         * policy to FALLBACK(1), under which the field tap alone raises the
+         * phone's own keyboard bound straight to the external field — verified
+         * end to end on SM-S921U 2026-07-19 (IMMS bound HoneyBoard to the VD
+         * client, displayToShowIme=0, then native commitText, with ZERO injected
+         * keys, ZERO focused-display flips and ZERO tap-outside focus steals
+         * across 70 keypresses). That gives real autocorrect, swipe and voice.
+         *
+         * HISTORY — do not repeat: v1.5 first shipped this defaulting FALSE while
+         * the native chain existed ONLY on the keyboard button. The field-tap path
+         * begins with `if (!autoOpenRelayEnabled) return`, so a field tap did
+         * NOTHING AT ALL: no relay, no keyboard. The default is back to TRUE, and
+         * the false branch now always ends in a keyboard (native, else relay).
+         *
+         * NOTE: this default is declared in THREE places that must stay in sync —
+         * the SettingsScreen toggle, the PortalPadApp collect, and Reset.
          */
         val AUTO_OPEN_RELAY_ON_FIELD = booleanPreferencesKey("auto_open_relay_on_field")
+        /**
+         * Which tab the typing page lands on: true = Android keyboard (with text
+         * box), false = Custom keyboard. Default FALSE (custom is the shipped
+         * default keyboard).
+         *
+         * Before this the tab was `remember { mutableStateOf(true) }` — it reset
+         * to Custom on every open and was never stored, so a user who preferred
+         * the Android tab re-picked it every single time. Written from BOTH the
+         * Settings dropdown and from switching tabs inside the page, so the
+         * setting always describes what you'll actually get.
+         */
+        val RELAY_OPENS_ON_ANDROID_TAB = booleanPreferencesKey("relay_opens_on_android_tab")
+
+        /**
+         * PortalPad's own keyboard is drawn ON the external display, and a field
+         * tap there raises it. A fourth switch rather than a new combination of
+         * the three above: those encode exactly four modes between them, and
+         * there is no spare state to overload without one mode's settings
+         * becoming another mode's by accident.
+         *
+         * Takes priority when resolving the mode, so a stale IME_ON_EXTERNAL or
+         * landing-tab value left by an earlier session cannot outvote it.
+         */
+        val PORTALPAD_KB_ON_DISPLAY = booleanPreferencesKey("portalpad_kb_on_display")
+        /**
+         * PortalPad's own keyboard floats over the PHONE (a keys-only overlay,
+         * no text box) and types into the focused field — the on-phone sibling of
+         * the on-display keyboard. A fifth switch for the same reason the fourth
+         * one exists: the others encode exactly their own modes and there is no
+         * spare state to overload. Resolved with the same first-wins priority as
+         * PORTALPAD_KB_ON_DISPLAY so a stale flag can't outvote a deliberate pick.
+         */
+        val PORTALPAD_KB_FLOATING = booleanPreferencesKey("portalpad_kb_floating")
         /** Closing a window (Close all, Manage windows, radial/top-bar close,
          *  or Samsung's own caption/pill X) also removes its card from phone
          *  Recents via the removeTask binder. Default ON per SH; turning it
@@ -227,6 +278,47 @@ class PreferencesRepository(private val context: Context) {
         // User opted into the external mouse (persisted). Drives auto-resume:
         // re-arm capture on display/Bluetooth connect without re-toggling.
         val EXT_MOUSE_ENABLED = booleanPreferencesKey("ext_mouse_enabled")
+        // Per-device mode-toggle button map: "deviceName<TAB>linuxCode" lines,
+        // one per device. Pressing the mapped button while that device is
+        // captured flips input mode mouse<->remote (BluetoothMouseController).
+        val EXT_MOUSE_MODE_TOGGLE_MAP = stringPreferencesKey("ext_mouse_mode_toggle_map")
+        // How the mapped button fires: 0 tap, 1 double tap, 2 hold (500ms).
+        val EXT_MOUSE_TOGGLE_ACTIVATION = intPreferencesKey("ext_mouse_toggle_activation")
+
+        /**
+         * What a grabbed external mouse DOES. 0 = Mouse (cursor), 1 = Remote
+         * (the Remote tab's gesture vocabulary: swipes become D-pad arrows).
+         *
+         * Belongs to the mouse, not to whichever tab the phone is showing. It is
+         * a separate physical device, so setting it once should hold no matter
+         * what you are looking at.
+         */
+        val EXT_MOUSE_INPUT_MODE = androidx.datastore.preferences.core.intPreferencesKey(
+            "ext_mouse_input_mode",
+        )
+
+        /** Which pointer to capture, by device NAME. Empty = first found, which
+         *  is the historical behaviour and stays the default. Stored by name
+         *  because eventN is not stable across reboots or re-pairings, so a
+         *  stored number would silently come to mean a different device. */
+        val EXT_MOUSE_DEVICE = androidx.datastore.preferences.core.stringPreferencesKey(
+            "ext_mouse_device",
+        )
+
+        /** Remote-mode swipe distance: net device counts before a one-finger
+         *  swipe fires an arrow. Higher = must swipe further. Replaces the
+         *  hardcoded REMOTE_MOVE_MIN so it can be felt-tuned instead of guessed.
+         *  Only meaningful in Remote input mode. */
+        val EXT_MOUSE_SWIPE_DISTANCE = androidx.datastore.preferences.core.intPreferencesKey(
+            "ext_mouse_swipe_distance",
+        )
+
+        /** Reverse two-finger seek in Remote mode. REL_HWHEEL sign is not
+         *  standardised across devices, so on tested hardware a left swipe
+         *  reports positive and mapped to fast-forward, which is backwards.
+         *  Default TRUE corrects that; anyone whose device reports the opposite
+         *  sign turns it off. Same escape hatch as reverse-scroll in Mouse mode. */
+        val EXT_MOUSE_REVERSE_SEEK = booleanPreferencesKey("ext_mouse_reverse_seek")
         // One-time hint: shown the first time the trackpad arrange button is
         // tapped, teaching the long-press (arrange in order) gesture.
         val ARRANGE_LONGPRESS_HINT_SEEN = booleanPreferencesKey("arrange_longpress_hint_seen")
@@ -917,6 +1009,26 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setVibrationMs(value: Int) = context.dataStore.edit { it[Keys.VIBRATION_MS] = value }
     suspend fun setBool(key: Preferences.Key<Boolean>, value: Boolean) =
         context.dataStore.edit { it[key] = value }
+
+    /**
+     * Persist the three preferences that define one keyboard mode in a single
+     * DataStore transaction. The keyboard picker used to write them one at a
+     * time, briefly publishing impossible combinations while a mode changed
+     * (for example, external routing paired with an old relay landing tab).
+     */
+    suspend fun setKeyboardMode(
+        imeOnExternal: Boolean,
+        autoOpenRelay: Boolean,
+        relayOpensOnAndroidTab: Boolean,
+        portalPadKbOnDisplay: Boolean,
+        portalPadKbFloating: Boolean,
+    ) = context.dataStore.edit { p ->
+        p[Keys.IME_ON_EXTERNAL] = imeOnExternal
+        p[Keys.AUTO_OPEN_RELAY_ON_FIELD] = autoOpenRelay
+        p[Keys.RELAY_OPENS_ON_ANDROID_TAB] = relayOpensOnAndroidTab
+        p[Keys.PORTALPAD_KB_ON_DISPLAY] = portalPadKbOnDisplay
+        p[Keys.PORTALPAD_KB_FLOATING] = portalPadKbFloating
+    }
 
     /**
      * Wipe every stored preference. Used by Settings → Diagnostics → Reset

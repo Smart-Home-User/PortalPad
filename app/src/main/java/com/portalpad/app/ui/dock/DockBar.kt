@@ -2,6 +2,7 @@ package com.portalpad.app.ui.dock
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -10,6 +11,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import com.portalpad.app.ui.common.MenuScrollThumb
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -101,6 +103,7 @@ import com.portalpad.app.ui.theme.AbSurfaceElevated
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -124,6 +127,9 @@ private const val SCROLL_STEP_PX = 360f
 fun DockBar(
     dockFlow: Flow<DockConfig>,
     onLaunchEntry: (AppEntry) -> Unit,
+    // "New window" from the icon long-press menu, for apps that declare the
+    // multi-instance property. Null = host doesn't support it (row hidden).
+    onNewWindowEntry: ((AppEntry) -> Unit)? = null,
     onOpenSearch: () -> Unit = {},
     onOpenVoiceSearch: () -> Unit = {},
     onModalOpen: (Boolean) -> Unit = {},
@@ -1577,22 +1583,54 @@ fun DockBar(
         // it back — and the auto-hide timer is unchanged.)
 
         editingItem?.let { target ->
+            // "New window" eligibility: desktop mode + a real app entry (not a
+            // phone shortcut) + the app declares the multi-instance property.
+            // The property read is a ~1ms binder query of already-parsed manifest
+            // metadata, done once per menu open via remember - no perceptible cost.
+            val newWinDesktop by app.prefs
+                .bool(com.portalpad.app.data.PreferencesRepository.Keys.DESKTOP_MODE_ENABLED, false)
+                .collectAsState(initial = false)
+            val newWinEntry = (target.item as? DockItem.Shortcut)?.app
+                ?.takeIf { it.shortcutUri == null }
+            val newWinSupported = remember(newWinEntry?.packageName) {
+                supportsMultiInstance(app, newWinEntry?.packageName, newWinEntry?.componentName)
+            }
+            val newWinIsBrowser = remember(newWinEntry?.packageName) {
+                runCatching {
+                    com.portalpad.app.service.PortalPadAccessibilityService
+                        .isBrowserPkg(newWinEntry?.packageName)
+                }.getOrDefault(false)
+            }
+            // LIVE position (SH: the menu now stays open across Move presses,
+            // so the open-time index snapshot would go stale after the first
+            // move; the arrows' enabled states read this too, so they grey out
+            // at the ends in place).
+            val liveIndex = config.items.indexOfFirst { it.id == target.item.id }
+                .takeIf { it >= 0 } ?: target.index
             ItemEditMenu(
                 item = target.item,
-                index = target.index,
+                index = liveIndex,
                 config = config,
+                newWindowLabel = if (newWinIsBrowser) "New browser window" else "New window",
+                onNewWindow = if (
+                    onNewWindowEntry != null && newWinDesktop &&
+                    newWinSupported && newWinEntry != null
+                ) {
+                    { onNewWindowEntry(newWinEntry); editingItem = null }
+                } else null,
                 onDismiss = { editingItem = null },
                 onMoveLeft = {
-                    if (target.index > 0) {
-                        scope.launch { app.prefs.setDockConfig(config.moveItem(target.index, target.index - 1)) }
+                    // Menu STAYS OPEN (SH): Move is an iterative nudge -
+                    // repeated presses walk the icon along the dock (visible
+                    // behind the dim scrim); dismiss by tapping outside.
+                    if (liveIndex > 0) {
+                        scope.launch { app.prefs.setDockConfig(config.moveItem(liveIndex, liveIndex - 1)) }
                     }
-                    editingItem = null
                 },
                 onMoveRight = {
-                    if (target.index < config.items.size - 1) {
-                        scope.launch { app.prefs.setDockConfig(config.moveItem(target.index, target.index + 1)) }
+                    if (liveIndex < config.items.size - 1) {
+                        scope.launch { app.prefs.setDockConfig(config.moveItem(liveIndex, liveIndex + 1)) }
                     }
-                    editingItem = null
                 },
                 onRemove = {
                     scope.launch { app.prefs.setDockConfig(config.removeItem(target.item.id)) }
@@ -2237,6 +2275,42 @@ private fun Modifier.folderTileMagnify(
             scaleY = animScale
             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
         }
+}
+
+/**
+ * Folder-window analogue of [dockRightClickTarget]: opens [onMenu] when the
+ * in-process FOLDER right-click tick fires AND the cursor is inside THIS
+ * tile's 2D bounds (the grid wraps, so both axes matter). Same injected-cursor
+ * coordinate math as [folderTileMagnify].
+ */
+@Composable
+private fun Modifier.folderTileRightClickTarget(
+    cursorXPx: Float,
+    cursorYPx: Float,
+    onMenu: () -> Unit,
+): Modifier {
+    var left by remember { mutableStateOf(Float.NaN) }
+    var top by remember { mutableStateOf(Float.NaN) }
+    var right by remember { mutableStateOf(Float.NaN) }
+    var bottom by remember { mutableStateOf(Float.NaN) }
+    val tick = com.portalpad.app.PortalPadApp.instance.injector.folderRightClickTick
+    LaunchedEffect(tick, cursorXPx, cursorYPx, left, top, right, bottom) {
+        tick.collect {
+            if (!cursorXPx.isNaN() && !left.isNaN() &&
+                cursorXPx >= left && cursorXPx <= right &&
+                cursorYPx >= top && cursorYPx <= bottom
+            ) {
+                onMenu()
+            }
+        }
+    }
+    return this.onGloballyPositioned { coords ->
+        val pos = coords.positionInRoot()
+        left = pos.x
+        top = pos.y
+        right = pos.x + coords.size.width
+        bottom = pos.y + coords.size.height
+    }
 }
 
 /**
@@ -3258,6 +3332,19 @@ private fun FolderPopup(
     var manageItem by remember { mutableStateOf<DockItem?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
 
+    // Route press-and-hold in-process while this popup is open (SH: the
+    // injected long-press reached our own window as a plain tap and just
+    // LAUNCHED the item instead of opening its menu - same reason the dock
+    // band and widget overlay route their right-clicks in-process). Counter
+    // increments per open popup so nested sub-folder popups keep it armed.
+    if (!previewMode) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            val inj = com.portalpad.app.PortalPadApp.instance.injector
+            inj.folderWindowsOpen++
+            onDispose { inj.folderWindowsOpen-- }
+        }
+    }
+
     // Global folder-window style (gradient background + app-label color).
     val fwConfig by com.portalpad.app.PortalPadApp.instance.prefs.folderWindowConfig
         .collectAsState(initial = com.portalpad.app.data.FolderWindowConfig())
@@ -3275,6 +3362,25 @@ private fun FolderPopup(
     // Adaptive colors for the folder controls (title, Sort by, toolbar buttons),
     // derived from the background so they stay legible on any chosen color.
     val fcColors = folderControlColors(Color(fwStyle.colorAInt()), Color(fwStyle.colorBInt()))
+    // Long-press item-menu theme matching the FOLDER WINDOW background (SH):
+    // same derivation as the dock's long-press menu theme (opaque gradient +
+    // luminance-flipped content/danger), so the popup reads as part of the
+    // folder instead of the fixed app theme.
+    val folderMenuTheme = remember(fwStyle) {
+        val cA = Color(fwStyle.colorAInt())
+        val cB = Color(fwStyle.colorBInt())
+        val dark = (luminanceOf(cA) + luminanceOf(cB)) / 2f < 0.5f
+        DockMenuTheme(
+            brush = com.portalpad.app.ui.common.toComposeBrush(fwStyle, opaque = true),
+            solid = Color(
+                (cA.red + cB.red) / 2f,
+                (cA.green + cB.green) / 2f,
+                (cA.blue + cB.blue) / 2f,
+            ),
+            content = if (dark) Color(0xFFF3F1F7) else Color(0xFF15131A),
+            danger = if (dark) Color(0xFFFF6B6B) else Color(0xFFC62828),
+        )
+    }
     // Contrast-adaptive color for preview placeholder squares: pick light-on-dark
     // or dark-on-light from the average luminance of the background gradient, so
     // the squares stay visible whatever background color the user sets.
@@ -3352,76 +3458,108 @@ private fun FolderPopup(
                 Modifier.padding(20.dp).width(popupContentDp.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Header: back (when nested) + title + toolbar.
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (depth > 1) {
-                        Icon(
-                            Icons.Default.KeyboardArrowLeft,
-                            contentDescription = "Back",
-                            tint = AbOnSurface,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onBack() }
-                                .padding(4.dp),
+                // Header (SH): back (when nested) + the folder's own icon +
+                // title on the left, the dock-style + pill window-centered,
+                // Sort + pencil on the right.
+                Box(Modifier.fillMaxWidth()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        // LEFT CLUSTER capped just short of the centered +
+                        // pill (SH): chevron + icon + title TOGETHER can never
+                        // reach it, at any window width or nesting depth - the
+                        // title ellipsizes ("...") first.
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.widthIn(max = (popupContentDp * 0.5f - 30f).dp),
+                        ) {
+                            if (depth > 1) {
+                                Icon(
+                                    Icons.Default.KeyboardArrowLeft,
+                                    contentDescription = "Back",
+                                    tint = AbOnSurface,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onBack() }
+                                        .padding(4.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            // The folder's own icon at title height (SH):
+                            // identity at a glance, live feedback from
+                            // "Replace folder icon".
+                            FolderIcon(folder = folder, sizeDp = 26)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                folder.label,
+                                color = fcColors.content,
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        SortControl(
+                            sort = folder.sort,
+                            ascending = folder.sortAscending,
+                            colors = fcColors,
+                            onChange = { mode, asc ->
+                                onConfigChange(config.sortFolder(folder.id, mode, asc, recentMillis))
+                            },
                         )
                         Spacer(Modifier.width(8.dp))
+                        FolderEditButton(
+                            colors = fcColors,
+                            onIcon = { editAppearance = true },
+                            onRename = { launchRenameOnPhone(ctx, folder.id, folder.label) },
+                            onDelete = { confirmDelete = true },
+                        )
                     }
-                    Text(
-                        folder.label,
-                        color = fcColors.content,
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                    )
-                    SortControl(
-                        sort = folder.sort,
-                        ascending = folder.sortAscending,
+                    // Dock-parity + pill, window-centered (SH): its two-item
+                    // menu replaces the old Add apps button and the pencil
+                    // menu's New folder row.
+                    FolderAddButton(
                         colors = fcColors,
-                        onChange = { mode, asc ->
-                            onConfigChange(config.sortFolder(folder.id, mode, asc, recentMillis))
-                        },
+                        onAddApps = { openPickerForFolder(folder.id) },
+                        onNewFolder = { onConfigChange(config.addSubFolder(folder.id, "Folder")) },
+                        modifier = Modifier.align(Alignment.Center),
                     )
-                }
-                androidx.compose.foundation.layout.FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FolderToolbarButton("Icon", fcColors) { editAppearance = true }
-                    FolderToolbarButton("Rename", fcColors) { launchRenameOnPhone(ctx, folder.id, folder.label) }
-                    FolderToolbarButton("New folder", fcColors) {
-                        onConfigChange(config.addSubFolder(folder.id, "Folder"))
-                    }
-                    FolderToolbarButton("Add apps", fcColors) { openPickerForFolder(folder.id) }
-                    FolderToolbarButton("Delete", fcColors, danger = true) { confirmDelete = true }
                 }
 
                 if (folder.contents.isEmpty()) {
                     Text(
-                        "Empty folder. Use \"Add apps\" or long-press a dock app and move it in.",
+                        "Empty folder. Use the + button or long-press a dock app and move it in.",
                         color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodyMedium,
                     )
                 } else {
-                    // Wrapping grid of contents (apps + sub-folders). Constrained
-                    // in height + scrollable so a full folder doesn't overflow the
-                    // popup off-screen; a visible scrollbar appears when it does.
+                    // Wrapping grid, FOLDERS FIRST then apps with a hairline
+                    // between (SH): file-manager convention, no tabs; the
+                    // divider only draws when both groups exist. Constrained
+                    // in height + scrollable so a full folder doesn't overflow
+                    // the popup off-screen; a visible scrollbar appears when
+                    // it does.
                     val gridScroll = rememberScrollState()
-                    Box {
-                        androidx.compose.foundation.layout.FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(gridSpacingDp.dp, fwGridHAlign),
-                            verticalArrangement = Arrangement.spacedBy(gridSpacingDp.dp),
-                            maxItemsInEachRow = fwCols,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = gridMaxHeightDp.dp)
-                                .verticalScroll(gridScroll)
-                                // Top inset = magnify head-room. The TOP row scales up
-                                // ~18% on hover (centered), so it grows ~9% past the
-                                // scroll's top edge and was clipped against the toolbar
-                                // above; this leading space gives it room to pop.
-                                .padding(top = (fwTile * 0.14f).dp, end = 10.dp),
-                        ) {
-                        folder.contents.forEach { child ->
+                    // Section split. One Sort by governs both bands, each
+                    // within its own group; under "Recently Installed" folders
+                    // have no install date so they fall back to A-Z.
+                    val folderItems = folder.contents.filterIsInstance<DockItem.Folder>().let { fs ->
+                        if (folder.sort == DockSort.RECENT) fs.sortedBy { it.label.lowercase() } else fs
+                    }
+                    val appItems = folder.contents.filterIsInstance<DockItem.Shortcut>()
+                    // Viewport cap = configured APP rows + whatever the folders
+                    // band, divider, and magnify head-room consume (SH: after
+                    // the grouping build the cap ignored those, so the last
+                    // visible row clipped mid-icon and dead space pooled below).
+                    val folderRowCount =
+                        if (folderItems.isEmpty()) 0 else (folderItems.size + fwCols - 1) / fwCols
+                    val dividerBlockDp =
+                        if (folderRowCount > 0 && appItems.isNotEmpty()) 25 else 0
+                    val bandsExtraDp = folderRowCount * (fwTile + labelBandDp) +
+                        (folderRowCount - 1).coerceAtLeast(0) * gridSpacingDp + dividerBlockDp
+                    val viewportCapDp = gridMaxHeightDp + bandsExtraDp + (fwTile * 0.14f)
+                    val tile: @Composable (DockItem) -> Unit = { child ->
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier.width(tileCellDp.dp),
@@ -3432,6 +3570,9 @@ private fun FolderPopup(
                                         .folderTileMagnify(
                                             magnifyCursorX, magnifyCursorY, fwTile.toFloat(),
                                         )
+                                        .folderTileRightClickTarget(
+                                            magnifyCursorX, magnifyCursorY,
+                                        ) { manageItem = child }
                                         .combinedClickable(
                                             interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                                             indication = null,
@@ -3477,28 +3618,154 @@ private fun FolderPopup(
                                     )
                                 }
                             }
+                    }
+                    Box {
+                        Column(
+                            Modifier
+                                // DIRECTIONAL edge fades (SH): alpha-mask the
+                                // viewport edge that has more content beyond it
+                                // (top fades only after scrolling down, bottom
+                                // only while more remains below) - information,
+                                // not decoration; a mask works over any folder
+                                // background color.
+                                .graphicsLayer {
+                                    compositingStrategy =
+                                        androidx.compose.ui.graphics.CompositingStrategy.Offscreen
+                                }
+                                .drawWithContent {
+                                    drawContent()
+                                    val fade = 28.dp.toPx()
+                                    if (gridScroll.value > 0) {
+                                        drawRect(
+                                            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                0f to Color.Transparent,
+                                                1f to Color.Black,
+                                                startY = 0f,
+                                                endY = fade,
+                                            ),
+                                            size = androidx.compose.ui.geometry.Size(size.width, fade),
+                                            blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
+                                        )
+                                    }
+                                    if (gridScroll.value < gridScroll.maxValue) {
+                                        drawRect(
+                                            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                0f to Color.Black,
+                                                1f to Color.Transparent,
+                                                startY = size.height - fade,
+                                                endY = size.height,
+                                            ),
+                                            topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - fade),
+                                            size = androidx.compose.ui.geometry.Size(size.width, fade),
+                                            blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
+                                        )
+                                    }
+                                }
+                                .fillMaxWidth()
+                                .heightIn(max = viewportCapDp.dp)
+                                .verticalScroll(gridScroll)
+                                // Top inset = magnify head-room. The TOP row scales up
+                                // ~18% on hover (centered), so it grows ~9% past the
+                                // scroll's top edge and was clipped against the toolbar
+                                // above; this leading space gives it room to pop.
+                                .padding(top = (fwTile * 0.14f).dp, end = 10.dp),
+                        ) {
+                            @Composable fun grid(items: List<DockItem>) {
+                                androidx.compose.foundation.layout.FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(gridSpacingDp.dp, fwGridHAlign),
+                                    verticalArrangement = Arrangement.spacedBy(gridSpacingDp.dp),
+                                    maxItemsInEachRow = fwCols,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    items.forEach { child -> tile(child) }
+                                }
+                            }
+                            if (folderItems.isNotEmpty()) grid(folderItems)
+                            if (folderItems.isNotEmpty() && appItems.isNotEmpty()) {
+                                androidx.compose.material3.HorizontalDivider(
+                                    color = com.portalpad.app.ui.common.adaptiveHairline(fcColors.content),
+                                    // 12dp each side (SH): the hover-magnify
+                                    // grows icons toward the line; symmetric
+                                    // padding keeps it centered.
+                                    modifier = Modifier.padding(
+                                        vertical = 12.dp,
+                                        horizontal = 2.dp,
+                                    ),
+                                )
+                            }
+                            if (appItems.isNotEmpty()) grid(appItems)
                         }
-                        }
-                        // Visible scrollbar thumb (only when content overflows).
+                        // Scrollbar + corner chevrons (SH): the thumb track
+                        // is inset 22dp at each end so it stops clear of the
+                        // ▲/▼; thumb AND chevrons color from fcColors.content,
+                        // so they adapt to the folder background like the
+                        // header controls.
                         if (gridScroll.maxValue > 0) {
                             val frac = gridScroll.value.toFloat() / gridScroll.maxValue.toFloat()
                             Box(
                                 Modifier
                                     .align(Alignment.TopEnd)
+                                    // end = 4dp puts the 4dp track's CENTER at
+                                    // 6dp from the edge - the same center line
+                                    // the 12dp chevron boxes below produce, so
+                                    // the ▲/▼ sit exactly over the bar (SH:
+                                    // they were slightly left of it).
+                                    .padding(end = 4.dp)
                                     .fillMaxHeight()
                                     .width(4.dp),
                             ) {
                                 androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                                    val chevZone = 22.dp.toPx()
                                     val viewH = size.height
-                                    val thumbH = (viewH * 0.25f).coerceAtLeast(40f)
-                                    val y = (viewH - thumbH) * frac
+                                    val trackH = (viewH - 2f * chevZone).coerceAtLeast(1f)
+                                    val total = viewH + gridScroll.maxValue
+                                    val thumbH = (trackH * (viewH / total)).coerceIn(28f, trackH)
+                                    val y = chevZone + (trackH - thumbH) * frac
                                     drawRoundRect(
-                                        color = AbOnSurfaceMuted.copy(alpha = 0.5f),
+                                        color = fcColors.content.copy(alpha = 0.45f),
                                         topLeft = androidx.compose.ui.geometry.Offset(0f, y),
                                         size = androidx.compose.ui.geometry.Size(size.width, thumbH),
                                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f, 2f),
                                     )
                                 }
+                            }
+                            val chevScope = rememberCoroutineScope()
+                            val rowNudgePx = with(androidx.compose.ui.platform.LocalDensity.current) {
+                                (fwTile + labelBandDp + gridSpacingDp).dp.toPx()
+                            }
+                            val upEnabled = gridScroll.canScrollBackward
+                            val downEnabled = gridScroll.canScrollForward
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .width(12.dp)
+                                    .clickable(enabled = upEnabled) {
+                                        chevScope.launch { gridScroll.animateScrollBy(-rowNudgePx) }
+                                    }
+                                    .padding(vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "\u25B2",
+                                    color = fcColors.content.copy(alpha = if (upEnabled) 0.9f else 0.25f),
+                                    fontSize = 9.sp,
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .width(12.dp)
+                                    .clickable(enabled = downEnabled) {
+                                        chevScope.launch { gridScroll.animateScrollBy(rowNudgePx) }
+                                    }
+                                    .padding(vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "\u25BC",
+                                    color = fcColors.content.copy(alpha = if (downEnabled) 0.9f else 0.25f),
+                                    fontSize = 9.sp,
+                                )
                             }
                         }
                     }
@@ -3506,6 +3773,10 @@ private fun FolderPopup(
             }
         }
     }
+
+    // Sub-folder whose appearance editor is open (from the child's
+    // long-press menu; the pencil menu still edits the OPEN folder).
+    var editChildAppearance by remember { mutableStateOf<DockItem.Folder?>(null) }
 
     // Per-item management (long-press inside the folder).
     manageItem?.let { child ->
@@ -3519,17 +3790,20 @@ private fun FolderPopup(
         }
         FolderItemMenu(
             item = child,
+            theme = folderMenuTheme,
+            sortManual = folder.sort == DockSort.NONE,
             canMoveUp = idx > 0,
             canMoveDown = idx in 0 until (folder.contents.size - 1),
             moveTargets = otherFolders,
             onMoveUp = {
+                // Menu STAYS OPEN (SH), matching the dock's Move arrows: idx
+                // recomputes from the live config on each change, and the
+                // rows' canMoveUp/Down enabled states follow it.
                 if (idx > 0) onConfigChange(config.moveItemInFolder(folder.id, idx, idx - 1))
-                manageItem = null
             },
             onMoveDown = {
                 if (idx in 0 until (folder.contents.size - 1))
                     onConfigChange(config.moveItemInFolder(folder.id, idx, idx + 1))
-                manageItem = null
             },
             onMoveToFolder = { targetId ->
                 onConfigChange(config.moveIntoFolder(child.id, targetId)); manageItem = null
@@ -3538,8 +3812,34 @@ private fun FolderPopup(
             onMoveOut = {
                 onConfigChange(config.extractToTopLevel(child.id)); manageItem = null
             },
+            onEditIcon = if (child is DockItem.Folder) {
+                { manageItem = null; editChildAppearance = child }
+            } else {
+                null
+            },
+            onDeleteKeepApps = if (child is DockItem.Folder && child.contents.isNotEmpty()) {
+                { onConfigChange(config.dissolveFolder(child.id)); manageItem = null }
+            } else {
+                null
+            },
             onRemove = {
                 onConfigChange(config.deleteItem(child.id)); manageItem = null
+            },
+        )
+    }
+
+    editChildAppearance?.let { childFolder ->
+        FolderAppearanceEditor(
+            folder = childFolder,
+            onDismiss = { editChildAppearance = null },
+            onApply = { color, appearance, presetKey, symbol, iconPackPackage, iconPackDrawable ->
+                onConfigChange(
+                    config.setFolderAppearance(
+                        childFolder.id, color, appearance, presetKey, symbol,
+                        iconPackPackage, iconPackDrawable,
+                    )
+                )
+                editChildAppearance = null
             },
         )
     }
@@ -3620,11 +3920,14 @@ internal fun SortControl(
                     )
                     .border(
                         1.dp,
-                        colors.content.copy(alpha = 0.18f),
+                        com.portalpad.app.ui.common.adaptiveHairline(colors.content),
                         RoundedCornerShape(4.dp),
                     ),
             ) {
                 SortMenuItem("A–Z", colors) { menuOpen = false; onChange(DockSort.ALPHA, ascending) }
+                androidx.compose.material3.HorizontalDivider(
+                    color = com.portalpad.app.ui.common.adaptiveHairline(colors.content),
+                )
                 SortMenuItem("Recently Installed", colors) { menuOpen = false; onChange(DockSort.RECENT, ascending) }
             }
         }
@@ -3784,10 +4087,198 @@ private fun FolderToolbarButton(
     }
 }
 
+/**
+ * Dock-parity + pill for the folder window header (SH): same circular add
+ * affordance as the dock's, in the folder's adaptive colors, with the SAME
+ * tooltip text. Opens a two-item menu (Add apps / New folder) in the pencil
+ * menu's chrome.
+ */
+@Composable
+private fun FolderAddButton(
+    colors: FolderControlColors,
+    onAddApps: () -> Unit,
+    onNewFolder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(modifier) {
+        Box(
+            Modifier
+                .width(44.dp)
+                .height(26.dp)
+                .clip(RoundedCornerShape(50))
+                // Clear fill (SH): border + glyph carry the shape like the
+                // dock's + pill; hover still tints for cursor feedback.
+                .background(
+                    if (hovered || menuOpen) colors.content.copy(alpha = 0.15f)
+                    else Color.Transparent,
+                )
+                .border(1.dp, colors.chipBorder, RoundedCornerShape(50))
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null) { menuOpen = true },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Default.Add,
+                contentDescription = "Add apps or folders",
+                tint = colors.content,
+                modifier = Modifier.size(18.dp),
+            )
+            DockTooltip("Add apps or folders", visible = hovered && !menuOpen, labelSizeSp = 11f)
+        }
+        androidx.compose.material3.DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+            modifier = Modifier
+                .background(
+                    colors.surfaceBrush
+                        ?: androidx.compose.ui.graphics.SolidColor(colors.surface),
+                )
+                .border(
+                    1.dp,
+                    com.portalpad.app.ui.common.adaptiveHairline(colors.content),
+                    RoundedCornerShape(4.dp),
+                ),
+        ) {
+            SortMenuItem("Add apps", colors) { menuOpen = false; onAddApps() }
+            androidx.compose.material3.HorizontalDivider(
+                color = com.portalpad.app.ui.common.adaptiveHairline(colors.content),
+            )
+            SortMenuItem("New folder", colors) { menuOpen = false; onNewFolder() }
+        }
+    }
+}
+
+/**
+ * Edit glyph at the folder header's far right (SH's reference image): a thick
+ * square outline whose top-right is CUT AWAY, with a solid pencil crossing
+ * the gap at 45 deg - drawn on a Canvas in the folder-adaptive content color.
+ * Deliberately NOT a button: no chip, no border, no tooltip (the glyph
+ * self-explains); hover brightens and slightly grows the glyph itself. Opens
+ * the MANAGE menu (Replace folder icon / Rename folder / Delete folder) in
+ * the Sort by dropdown's chrome.
+ */
+@Composable
+private fun FolderEditButton(
+    colors: FolderControlColors,
+    onIcon: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box {
+        val active = hovered || menuOpen
+        androidx.compose.foundation.Canvas(
+            Modifier
+                .size(30.dp)
+                .graphicsLayer {
+                    val sc = if (active) 1.12f else 1f
+                    scaleX = sc
+                    scaleY = sc
+                }
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null) { menuOpen = true }
+                // 30dp hit area, 20dp glyph - clickable without drawn chrome.
+                .padding(5.dp),
+        ) {
+            val c = colors.content.copy(alpha = if (active) 1f else 0.78f)
+            val w = size.width
+            val h = size.height
+            val stroke = w * 0.11f
+            // Square outline, top-right segment omitted (the pencil's cut).
+            val square = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.62f, stroke / 2f)
+                lineTo(stroke / 2f, stroke / 2f)
+                lineTo(stroke / 2f, h - stroke / 2f)
+                lineTo(w - stroke / 2f, h - stroke / 2f)
+                lineTo(w - stroke / 2f, h * 0.45f)
+            }
+            drawPath(
+                square, c,
+                style = androidx.compose.ui.graphics.drawscope.Stroke(
+                    width = stroke,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Butt,
+                ),
+            )
+            // Solid pencil: flat eraser end at top-right, notched tip pointing
+            // down-left into the square. Built along the 45-deg axis.
+            val tipX = w * 0.30f
+            val tipY = h * 0.70f
+            val endX = w * 0.88f
+            val endY = h * 0.12f
+            val dx = endX - tipX
+            val dy = endY - tipY
+            val len = kotlin.math.sqrt(dx * dx + dy * dy)
+            val ux = dx / len
+            val uy = dy / len
+            val px = -uy
+            val py = ux
+            val bodyHalf = w * 0.11f
+            val tipLen = len * 0.30f
+            fun at(along: Float, side: Float) = androidx.compose.ui.geometry.Offset(
+                tipX + ux * along + px * side,
+                tipY + uy * along + py * side,
+            )
+            // Body stops short of the end; the ERASER is its own piece with a
+            // thin cut between them (SH's reference icon).
+            val bodyEnd = len * 0.74f
+            val pencil = androidx.compose.ui.graphics.Path().apply {
+                moveTo(tipX, tipY)
+                at(tipLen, bodyHalf).let { lineTo(it.x, it.y) }
+                at(bodyEnd, bodyHalf).let { lineTo(it.x, it.y) }
+                at(bodyEnd, -bodyHalf).let { lineTo(it.x, it.y) }
+                at(tipLen, -bodyHalf).let { lineTo(it.x, it.y) }
+                close()
+            }
+            drawPath(pencil, c)
+            val eraser = androidx.compose.ui.graphics.Path().apply {
+                at(len * 0.85f, bodyHalf).let { moveTo(it.x, it.y) }
+                at(len, bodyHalf).let { lineTo(it.x, it.y) }
+                at(len, -bodyHalf).let { lineTo(it.x, it.y) }
+                at(len * 0.85f, -bodyHalf).let { lineTo(it.x, it.y) }
+                close()
+            }
+            drawPath(eraser, c)
+        }
+        androidx.compose.material3.DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+            modifier = Modifier
+                .background(
+                    colors.surfaceBrush
+                        ?: androidx.compose.ui.graphics.SolidColor(colors.surface),
+                )
+                .border(
+                    1.dp,
+                    com.portalpad.app.ui.common.adaptiveHairline(colors.content),
+                    RoundedCornerShape(4.dp),
+                ),
+        ) {
+            @Composable fun sep() = androidx.compose.material3.HorizontalDivider(
+                color = com.portalpad.app.ui.common.adaptiveHairline(colors.content),
+            )
+            // Full phrases (SH): "Icon"/"Rename"/"Delete" alone read
+            // ambiguous in a menu that manages a folder.
+            SortMenuItem("Replace folder icon", colors) { menuOpen = false; onIcon() }
+            sep()
+            SortMenuItem("Rename folder", colors) { menuOpen = false; onRename() }
+            sep()
+            // Danger last, same AbAccent the old toolbar Delete used.
+            SortMenuItem("Delete folder", colors.copy(content = AbAccent)) { menuOpen = false; onDelete() }
+        }
+    }
+}
+
 /** Long-press menu for an item INSIDE a folder. */
 @Composable
 private fun FolderItemMenu(
     item: DockItem,
+    theme: DockMenuTheme,
+    sortManual: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     moveTargets: List<DockItem.Folder>,
@@ -3796,48 +4287,148 @@ private fun FolderItemMenu(
     onMoveToFolder: (String) -> Unit,
     onDismiss: () -> Unit,
     onMoveOut: () -> Unit,
+    onEditIcon: (() -> Unit)? = null,
+    onDeleteKeepApps: (() -> Unit)? = null,
     onRemove: () -> Unit,
 ) {
     var pickFolder by remember { mutableStateOf(false) }
+    // Dock-menu chrome (SH: the wide flat AbSurface version looked wrong),
+    // themed to the FOLDER's own background: opaque gradient fill, adaptive
+    // hairline border + row dividers, width capped like the dock menu.
+    val hairline = com.portalpad.app.ui.common.adaptiveHairline(theme.content)
     Box(
         Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onDismiss() },
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            color = AbSurface,
+            color = theme.solid,
             shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.padding(24.dp).clickable(enabled = false) {},
+            shadowElevation = 8.dp,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairline),
+            modifier = Modifier
+                .padding(24.dp)
+                .widthIn(max = 360.dp)
+                .clickable(enabled = false) {},
         ) {
+          Box(Modifier.background(theme.brush)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    item.label, color = AbOnSurface,
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
+                @Composable fun Sep() = androidx.compose.material3.HorizontalDivider(color = hairline)
+                // Icon + title header, dock-menu parity (SH).
+                Row(
+                    Modifier.padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    when (item) {
+                        is DockItem.Shortcut -> AppIcon(packageName = item.app.packageName, sizeDp = 28)
+                        is DockItem.Folder -> FolderIcon(folder = item, sizeDp = 28)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        item.label, color = theme.content,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
                 if (!pickFolder) {
-                    // Reorder within this folder.
-                    if (canMoveUp) MenuRow("Move up", onClick = onMoveUp)
-                    if (canMoveDown) MenuRow("Move down", onClick = onMoveDown)
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    val pkg = (item as? DockItem.Shortcut)?.app?.packageName
+                    val rowC = theme.content
+                    val rowD = theme.danger
+                    // Dock-parity rows (SH), minus reorder outside Manual sort.
+                    // App info first, same freeform-aware launcher as the dock.
+                    if (item is DockItem.Shortcut && !pkg.isNullOrBlank() && !pkg.startsWith("__")) {
+                        Sep()
+                        MenuRow("App info", contentColor = rowC, dangerColor = rowD) {
+                            onDismiss()
+                            launchAppInfoFromDock(ctx, pkg)
+                        }
+                    }
+                    if (item is DockItem.Shortcut) {
+                        Sep()
+                        MenuRow("Rename", contentColor = rowC, dangerColor = rowD) {
+                            onDismiss(); launchRenameOnPhone(ctx, item.id, item.label)
+                        }
+                    }
+                    if (item is DockItem.Folder) {
+                        // Manage a sub-folder without opening it first (SH).
+                        if (onEditIcon != null) {
+                            Sep()
+                            MenuRow("Replace folder icon", contentColor = rowC, dangerColor = rowD, onClick = onEditIcon)
+                        }
+                        Sep()
+                        MenuRow("Rename folder", contentColor = rowC, dangerColor = rowD) {
+                            onDismiss(); launchRenameOnPhone(ctx, item.id, item.label)
+                        }
+                    }
+                    // Reorder only under Manual sort - with a sort active the
+                    // sorter owns the order (SH).
+                    if (sortManual) {
+                        if (canMoveUp) {
+                            Sep()
+                            MenuRow("Move up", contentColor = rowC, dangerColor = rowD, onClick = onMoveUp)
+                        }
+                        if (canMoveDown) {
+                            Sep()
+                            MenuRow("Move down", contentColor = rowC, dangerColor = rowD, onClick = onMoveDown)
+                        }
+                    }
                     // Move into another folder (only if there's somewhere to go).
-                    if (moveTargets.isNotEmpty()) MenuRow("Move to folder…", onClick = { pickFolder = true })
-                    MenuRow("Move out to dock", onClick = onMoveOut)
+                    if (moveTargets.isNotEmpty()) {
+                        Sep()
+                        MenuRow("Move to folder…", contentColor = rowC, dangerColor = rowD, onClick = { pickFolder = true })
+                    }
+                    Sep()
+                    MenuRow("Move out to dock", contentColor = rowC, dangerColor = rowD, onClick = onMoveOut)
+                    if (item is DockItem.Folder && onDeleteKeepApps != null) {
+                        Sep()
+                        MenuRow("Delete folder, keep apps in dock", contentColor = rowC, dangerColor = rowD, onClick = onDeleteKeepApps)
+                    }
+                    Sep()
                     MenuRow(
                         if (item is DockItem.Folder) "Delete folder & apps" else "Remove",
                         danger = true, onClick = onRemove,
+                        contentColor = rowC, dangerColor = rowD,
                     )
+                    // Uninstall LAST + most drastic (dock parity): real
+                    // non-system apps only; fires Android's own uninstall
+                    // dialog - we never delete anything ourselves.
+                    val canUninstall = remember(pkg) {
+                        if (pkg.isNullOrBlank() || pkg.startsWith("__")) false
+                        else runCatching {
+                            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+                            ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0
+                        }.getOrDefault(false)
+                    }
+                    if (item is DockItem.Shortcut && canUninstall) {
+                        Sep()
+                        MenuRow("Uninstall app", danger = true, contentColor = rowC, dangerColor = rowD) {
+                            onDismiss()
+                            runCatching {
+                                ctx.startActivity(
+                                    android.content.Intent(
+                                        android.content.Intent.ACTION_DELETE,
+                                        android.net.Uri.parse("package:$pkg"),
+                                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }
+                        }
+                    }
                 } else {
                     // Sub-menu: choose the destination folder.
+                    Sep()
                     Text(
-                        "Move to…", color = AbOnSurfaceMuted,
+                        "Move to…", color = theme.content.copy(alpha = 0.65f),
                         style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(bottom = 4.dp),
+                        modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
                     )
-                    moveTargets.forEach { f ->
-                        MenuRow(f.label, onClick = { onMoveToFolder(f.id) })
+                    moveTargets.forEachIndexed { i, f ->
+                        if (i > 0) Sep()
+                        MenuRow(f.label, contentColor = theme.content, dangerColor = theme.danger, onClick = { onMoveToFolder(f.id) })
                     }
-                    MenuRow("‹ Back", onClick = { pickFolder = false })
+                    Sep()
+                    MenuRow("‹ Back", contentColor = theme.content, dangerColor = theme.danger, onClick = { pickFolder = false })
                 }
             }
+          }
         }
     }
 }
@@ -3858,6 +4449,9 @@ private fun DeleteFolderDialog(
         Surface(
             color = AbSurface,
             shape = RoundedCornerShape(20.dp),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, com.portalpad.app.ui.theme.AbPrimaryDim,
+            ),
             modifier = Modifier.padding(24.dp).clickable(enabled = false) {},
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -3907,6 +4501,9 @@ internal fun FolderAppearanceEditor(
         Surface(
             color = AbSurface,
             shape = RoundedCornerShape(22.dp),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, com.portalpad.app.ui.theme.AbPrimaryDim,
+            ),
             modifier = Modifier.padding(24.dp).clickable(enabled = false) {},
         ) {
             Column(
@@ -4165,10 +4762,16 @@ private fun IconPackPicker(
                         onDismissRequest = { packMenuOpen = false },
                         modifier = Modifier
                             .background(AbSurfaceElevated)
+                            .border(1.dp, com.portalpad.app.ui.theme.AbPrimaryDim, RoundedCornerShape(10.dp))
                             .width(with(packDensity) { packAnchorWidthPx.toDp() })
                             .heightIn(max = 280.dp),
                     ) {
-                        packs.forEach { p ->
+                        packs.forEachIndexed { pi, p ->
+                            if (pi > 0) {
+                                androidx.compose.material3.HorizontalDivider(
+                                    color = com.portalpad.app.ui.theme.AbPrimaryDim.copy(alpha = 0.5f),
+                                )
+                            }
                             androidx.compose.material3.DropdownMenuItem(
                                 text = {
                                     Text(
@@ -4312,6 +4915,11 @@ private fun ItemEditMenu(
     item: DockItem,
     index: Int,
     config: DockConfig,
+    // Non-null only when this app can open a second window (desktop mode + the
+    // app declares the multi-instance property). A row that is sometimes absent
+    // beats one that sometimes breaks a single-instance app.
+    onNewWindow: (() -> Unit)? = null,
+    newWindowLabel: String = "New window",
     onDismiss: () -> Unit,
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
@@ -4324,6 +4932,33 @@ private fun ItemEditMenu(
     theme: DockMenuTheme,
 ) {
     val folders = config.items.filterIsInstance<DockItem.Folder>().filter { it.id != item.id }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    // Uninstallable = a real app package that is NOT a system app (system apps
+    // can't be uninstalled, only disabled). Resolved once per menu open.
+    val pkg = (item as? DockItem.Shortcut)?.app?.packageName
+    val canUninstall = remember(pkg) {
+        if (pkg.isNullOrBlank() || pkg.startsWith("__")) false
+        else runCatching {
+            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+            ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0
+        }.getOrDefault(false)
+    }
+    // In-place "Move into folders" submenu state (SH) - swaps the row
+    // cluster like the folder-item menu does, not a second floating popup.
+    var moveMenu by remember { mutableStateOf(false) }
+    val onUninstall: () -> Unit = {
+        onDismiss()
+        pkg?.let {
+            runCatching {
+                ctx.startActivity(
+                    android.content.Intent(
+                        android.content.Intent.ACTION_DELETE,
+                        android.net.Uri.parse("package:$it"),
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        }
+    }
 
     Box(
         Modifier
@@ -4332,10 +4967,16 @@ private fun ItemEditMenu(
             .clickable { onDismiss() },
         contentAlignment = Alignment.Center,
     ) {
+        // Border + row dividers derived from theme.content (already flipped for
+        // contrast against the user's chosen dock/folder background - SH: colors
+        // adapt). A Sep() before each row gives lines between every item; the
+        // first Sep doubles as the title separator.
+        val hairline = com.portalpad.app.ui.common.adaptiveHairline(theme.content)
         Surface(
             color = theme.solid,
             shape = RoundedCornerShape(20.dp),
             shadowElevation = 8.dp,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairline),
             modifier = Modifier
                 .padding(24.dp)
                 .widthIn(max = 360.dp),
@@ -4346,24 +4987,108 @@ private fun ItemEditMenu(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalAlignment = Alignment.Start,
             ) {
-                Text(
-                    item.label,
-                    color = theme.content, style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
+                // Item icon beside the title (SH): app icon for shortcuts,
+                // the folder's own icon for folders.
+                Row(
+                    Modifier.padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    when (item) {
+                        is DockItem.Shortcut -> AppIcon(packageName = item.app.packageName, sizeDp = 28)
+                        is DockItem.Folder -> FolderIcon(folder = item, sizeDp = 28)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        item.label,
+                        color = theme.content, style = MaterialTheme.typography.titleMedium,
+                    )
+                }
+                @Composable fun Sep() = androidx.compose.material3.HorizontalDivider(color = hairline)
+                if (moveMenu) {
+                    Sep()
+                    Text(
+                        "Move into\u2026", color = theme.content.copy(alpha = 0.6f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                    )
+                    val subScroll = rememberScrollState()
+                    val subOverflow = subScroll.maxValue > 0
+                    if (subOverflow) {
+                        com.portalpad.app.ui.common.ScrollEdgeChevron(subScroll, up = true, color = theme.content)
+                    }
+                    Box(Modifier.heightIn(max = 380.dp)) {
+                        Column(Modifier.verticalScroll(subScroll).fillMaxWidth()) {
+                            folders.forEachIndexed { i, folder ->
+                                if (i > 0) Sep()
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onMoveIntoFolder(folder.id) }
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    FolderIcon(folder = folder, sizeDp = 22)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        folder.label, color = theme.content,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        MenuScrollThumb(subScroll, color = theme.content.copy(alpha = 0.5f))
+                    }
+                    if (subOverflow) {
+                        com.portalpad.app.ui.common.ScrollEdgeChevron(subScroll, up = false, color = theme.content)
+                    }
+                    Sep()
+                    MenuRow("\u2039 Back", contentColor = theme.content, dangerColor = theme.danger) { moveMenu = false }
+                } else {
+                Sep()
+                if (item is DockItem.Shortcut && !pkg.isNullOrBlank() && !pkg.startsWith("__")) {
+                    // Right under the title (SH): Android's App info page is
+                    // where Disable lives for system apps.
+                    MenuRow("App info", contentColor = theme.content, dangerColor = theme.danger) {
+                        onDismiss()
+                        launchAppInfoFromDock(ctx, pkg)
+                    }
+                    Sep()
+                }
                 MenuRow("Rename", onClick = onRename, contentColor = theme.content, dangerColor = theme.danger)
+                Sep()
                 MenuRow("Reorder apps (drag mode)", onClick = onReorder, contentColor = theme.content, dangerColor = theme.danger)
-                MenuRow("Remove apps (remove mode)", danger = true, onClick = onRemoveMode, contentColor = theme.content, dangerColor = theme.danger)
+                Sep()
                 MenuRow("Move ←", enabled = index > 0, onClick = onMoveLeft, contentColor = theme.content, dangerColor = theme.danger)
+                Sep()
                 MenuRow("Move →", enabled = index < config.items.size - 1, onClick = onMoveRight, contentColor = theme.content, dangerColor = theme.danger)
                 if (item is DockItem.Shortcut && folders.isNotEmpty()) {
-                    folders.forEach { folder ->
-                        MenuRow("Move into \"${folder.label}\"", contentColor = theme.content, dangerColor = theme.danger) { onMoveIntoFolder(folder.id) }
-                    }
+                    // ONE row instead of one per folder (SH) - the folder list
+                    // lives in the in-place submenu now.
+                    Sep()
+                    MenuRow("Move into folders  \u203A", contentColor = theme.content, dangerColor = theme.danger) { moveMenu = true }
                 }
                 if (item is DockItem.Shortcut) {
+                    Sep()
                     MenuRow("New folder with this app", contentColor = theme.content, dangerColor = theme.danger) { onNewFolderWith() }
                 }
+                // CONDITIONAL row placed at the BOTTOM of the safe cluster, not the
+                // top: a row that only appears for some apps would shift every
+                // stable row's position on exactly those apps, breaking positional
+                // muscle memory. Label is dynamic - "New browser window" when the
+                // browser allowlist granted it, plain "New window" when the app's
+                // own multi-instance property did (calling a future property-
+                // declaring non-browser a browser would be wrong).
+                if (onNewWindow != null) {
+                    Sep()
+                    MenuRow(newWindowLabel, onClick = onNewWindow, contentColor = theme.content, dangerColor = theme.danger)
+                }
+                // Both removal actions adjacent at the bottom (SH's spec) - danger
+                // actions grouped, not interleaved with the move rows.
+                Sep()
+                MenuRow("Remove apps (remove mode)", danger = true, onClick = onRemoveMode, contentColor = theme.content, dangerColor = theme.danger)
+                Sep()
                 MenuRow(
                     if (item is DockItem.Folder) "Delete folder" else "Remove",
                     danger = true,
@@ -4371,6 +5096,23 @@ private fun ItemEditMenu(
                     contentColor = theme.content,
                     dangerColor = theme.danger,
                 )
+                // Uninstall LAST + most drastic (SH): Remove takes the app off
+                // the DOCK, Uninstall takes it off the DEVICE. App shortcuts
+                // only, and only when actually uninstallable (system apps
+                // can't be, so we never show a row that would fail). We never
+                // delete anything ourselves - it fires Android's own uninstall
+                // dialog, which the user confirms.
+                if (item is DockItem.Shortcut && canUninstall) {
+                    Sep()
+                    MenuRow(
+                        "Uninstall app",
+                        danger = true,
+                        onClick = onUninstall,
+                        contentColor = theme.content,
+                        dangerColor = theme.danger,
+                    )
+                }
+                } // end main-row cluster (else of moveMenu)
             }
           }
         }
@@ -4417,6 +5159,86 @@ internal fun renameDockItem(config: DockConfig, id: String, newLabel: String): D
         }
     }
     return config.copy(items = renameIn(config.items))
+}
+
+/**
+ * Open Android's App info page for [pkg] from the dock long-press menu.
+ *
+ * DESKTOP mode: launched BORN-FREEFORM on the external display via shell. A
+ * plain launch lands maximized there, and the desktop converter relaunches
+ * maximized windows by APP, not by intent - the App-info target was lost and
+ * it landed on generic Settings (SH field report, 2026-07-24). Starting with
+ * `--windowingMode 5` means the converter never fires and the intent
+ * survives. Counted against the max-window cap EXACTLY like app launches
+ * (SH: no special case), with a glasses toast when blocked.
+ * THEATER (or shell not ready): plain launch - fullscreen there is by design.
+ */
+internal fun launchAppInfoFromDock(ctx: android.content.Context, pkg: String) {
+    val app = com.portalpad.app.PortalPadApp.instance
+    val plainLaunch = {
+        runCatching {
+            ctx.startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:$pkg"),
+                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+        Unit
+    }
+    val desktop = runCatching {
+        kotlinx.coroutines.runBlocking {
+            app.prefs.bool(
+                com.portalpad.app.data.PreferencesRepository.Keys.DESKTOP_MODE_ENABLED,
+                default = false,
+            ).first()
+        }
+    }.getOrDefault(false)
+    val displayId = runCatching { ctx.display?.displayId }.getOrNull()
+        ?: app.externalDisplayId.value ?: 0
+    if (!desktop || displayId == 0 || !app.access.isReady) {
+        plainLaunch()
+        return
+    }
+    Thread {
+        // Same cap gate as app launches - App info takes a slot like any window.
+        val max = runCatching {
+            kotlinx.coroutines.runBlocking {
+                app.prefs.int(
+                    com.portalpad.app.data.PreferencesRepository.Keys.MAX_WINDOWS, 5,
+                ).first()
+            }
+        }.getOrDefault(5).coerceIn(1, 8)
+        val open = runCatching { app.freeform.countExternalWindows() }.getOrDefault(0)
+        if (open >= max) {
+            runCatching {
+                val dm = ctx.getSystemService(android.content.Context.DISPLAY_SERVICE)
+                    as android.hardware.display.DisplayManager
+                val disp = dm.getDisplay(displayId)
+                if (disp != null) {
+                    com.portalpad.app.presentation.GlassesToast.show(
+                        app, disp,
+                        "Window limit reached ($open/$max). Close a window first.",
+                        3500L,
+                    )
+                }
+            }
+            return@Thread
+        }
+        val out = runCatching {
+            app.access.execShell(
+                "am start --display $displayId --windowingMode 5 " +
+                    "-a android.settings.APPLICATION_DETAILS_SETTINGS -d package:$pkg",
+            )
+        }.getOrDefault("Error")
+        if (out.contains("Error", ignoreCase = true) ||
+            out.contains("Exception", ignoreCase = true)
+        ) {
+            // Fallback: plain launch. The converter may still relaunch it,
+            // but a wrong Settings page beats nothing at all.
+            plainLaunch()
+        }
+    }.start()
 }
 
 /**
@@ -5235,4 +6057,51 @@ private fun DockBattery(
             style = androidx.compose.ui.text.TextStyle(shadow = dockTextShadow()),
         )
     }
+}
+
+
+/**
+ * True when [pkg] declares android.window.PROPERTY_SUPPORTS_MULTI_INSTANCE_SYSTEM_UI -
+ * the manifest property desktop-windowing taskbars use to decide whether to offer a
+ * "New window" action (Chrome declares it). Adoption is sparse and that is the
+ * accepted tradeoff: the broader launchMode heuristic over-promises, because the
+ * system ALLOWING a second instance does not mean the app handles one gracefully -
+ * which is exactly why Google made this an opt-in property.
+ * A ~1ms binder read of already-parsed metadata; called from remember at menu open.
+ */
+private fun supportsMultiInstance(
+    context: android.content.Context,
+    pkg: String?,
+    componentName: String?,
+): Boolean {
+    if (pkg.isNullOrBlank() || android.os.Build.VERSION.SDK_INT < 33) return false
+    val prop = "android.window.PROPERTY_SUPPORTS_MULTI_INSTANCE_SYSTEM_UI"
+    val pm = context.packageManager
+    // COMPONENT-level first, then application-level - AOSP's MultiInstanceHelper
+    // checks both, and an app may declare the property on its launcher ACTIVITY,
+    // which an application-level query misses. The first ship of this row checked
+    // only the application level and never showed on Chrome (SH flash report).
+    // The log line is deliberate: SH's next capture answers which level (if any)
+    // the app declares, instead of another guess.
+    val compResult = runCatching {
+        val comp = componentName?.takeIf { it.isNotBlank() }
+            ?.let { android.content.ComponentName.unflattenFromString("$pkg/$it") }
+        if (comp == null) null else pm.getProperty(prop, comp).boolean
+    }.getOrNull()
+    val appResult = runCatching { pm.getProperty(prop, pkg).boolean }.getOrNull()
+    // Browser allowlist (SH's call, 2026-07-23): Chrome on this OS build declares
+    // the property at NEITHER level, yet multi-window browsing is the whole use
+    // case that motivated the row. Browsers are the canonical multi-instance
+    // apps; isBrowserPkg = curated set + the system's own web-link-handler
+    // registry (shared with the relay). Worst case on a single-task browser
+    // (older Firefox), forceNewTask just refocuses the existing window - a
+    // harmless no-op, not a broken app.
+    val browser = runCatching {
+        com.portalpad.app.service.PortalPadAccessibilityService.isBrowserPkg(pkg)
+    }.getOrDefault(false)
+    android.util.Log.d(
+        "DockOverlay",
+        "multi-instance check $pkg: component=$compResult app=$appResult browser=$browser",
+    )
+    return compResult == true || appResult == true || browser
 }

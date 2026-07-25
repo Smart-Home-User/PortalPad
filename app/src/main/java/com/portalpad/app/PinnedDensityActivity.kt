@@ -4,7 +4,12 @@ import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
@@ -46,7 +51,13 @@ abstract class PinnedDensityActivity : ComponentActivity() {
      * null at startup. On a genuine loss we bring PortalPad to the front so the user
      * lands somewhere sensible rather than on whatever was behind this screen.
      */
-    protected fun finishWhenExternalDisplayGone(graceMs: Long = 5000L) {
+    protected fun finishWhenExternalDisplayGone(graceMs: Long = 5000L, showBanner: Boolean = true) {
+        // A page that dies on disconnect should also SAY so while it dies. The
+        // banner overlay is opt-in via this same call so the two can't drift: any
+        // page that finishes on unplug now shows the notice on top of itself
+        // during the grace window (SH: several sub-pages showed nothing).
+        // showBanner=false for pages that render their own banner (the relay).
+        if (showBanner) attachDisconnectBannerOverlay()
         val app = application as? PortalPadApp ?: return
         lifecycleScope.launch {
             var sawDisplay = false
@@ -99,6 +110,59 @@ abstract class PinnedDensityActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Overlay the "External Display Disconnected" banner on TOP of this activity's
+     * content (via addContentView, so it covers whatever the page rendered). The
+     * banner emits nothing until a disconnect (its own `if (!visible) return`), so
+     * this idle overlay never intercepts touches. Driven by the PHYSICAL id, which
+     * clears the instant the panel unplugs (the VD id lingers ~10s). onReturnNow
+     * skips the grace wait and returns to PortalPad immediately.
+     */
+    private fun attachDisconnectBannerOverlay() {
+        val app = application as? PortalPadApp ?: return
+        val compose = androidx.compose.ui.platform.ComposeView(this).apply {
+            setViewTreeLifecycleOwner(this@PinnedDensityActivity)
+            setViewTreeSavedStateRegistryOwner(this@PinnedDensityActivity)
+            setViewTreeViewModelStoreOwner(this@PinnedDensityActivity)
+            setContent {
+                com.portalpad.app.ui.theme.PortalPadTheme {
+                    val id by app.physicalExternalDisplayId
+                        .collectAsState(initial = app.physicalExternalDisplayId.value)
+                    com.portalpad.app.ui.common.DisconnectBanner(
+                        externalDisplayId = id,
+                        onReturnNow = { returnToPortalPadNow() },
+                    )
+                }
+            }
+        }
+        runCatching {
+            addContentView(
+                compose,
+                android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+    }
+
+    /** Return to PortalPad on display 0 and finish this page (shared by the
+     *  banner's "return now" and the grace-timeout finish). */
+    private fun returnToPortalPadNow() {
+        runCatching {
+            val intent = android.content.Intent(this, MainActivity::class.java).addFlags(
+                android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+            )
+            val opts = android.app.ActivityOptions.makeBasic().apply {
+                runCatching { launchDisplayId = android.view.Display.DEFAULT_DISPLAY }
+            }
+            startActivity(intent, opts.toBundle())
+        }
+        finish()
     }
 
     /**

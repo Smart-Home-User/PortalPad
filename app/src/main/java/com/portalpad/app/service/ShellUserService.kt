@@ -556,6 +556,87 @@ class ShellUserService : IShellService.Stub {
         }
     }
 
+    /**
+     * Hide the currently shown IME from InputMethodManagerService itself.
+     *
+     * Direct mode's editor belongs to the external app while the IME is drawn on
+     * display 0. TrackpadActivity therefore has no served View/window token, so
+     * both of its public client-side hide APIs are rejected with
+     * PHASE_CLIENT_VIEW_SERVED. Android 16 exposes this zero-argument server-side
+     * test API specifically without a client token. The shell identity used by
+     * Shizuku/root has TEST_INPUT_METHOD on the target device (verified
+     * 2026-07-20). Invoke it once only for the user's explicit Back/hide action.
+     */
+    override fun hideImeFromServer(): Boolean {
+        return try {
+            val imm = getInputMethodManagerService() ?: run {
+                Log.w(TAG, "hideImeFromServer: no IInputMethodManager")
+                return false
+            }
+            val method = imm.javaClass.methods.firstOrNull {
+                it.name == "hideSoftInputFromServerForTest" && it.parameterCount == 0
+            } ?: run {
+                Log.w(TAG, "hideImeFromServer: method unavailable")
+                return false
+            }
+            runCatching { method.invoke(imm) }.fold(
+                onSuccess = {
+                    Log.i(TAG, "DIAG-NATIVEKB server-side IME hide invoked")
+                    true
+                },
+                onFailure = {
+                    Log.w(TAG, "hideImeFromServer invocation failed", it)
+                    false
+                },
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "hideImeFromServer failed", t)
+            false
+        }
+    }
+
+    /**
+     * True when a soft keyboard is currently showing. Used by the native-keyboard
+     * path to decide whether the phone keyboard actually came up for an
+     * external-display field, or whether we must fall back to the relay page.
+     *
+     * EVIDENCE: showImeOnFocusedEditor's failure log on this ROM (SM-S921U,
+     * One UI / Android 16) dumped IInputMethodManager's methods — there is NO
+     * showSoftInput (which is why forcing a show never worked here), but there
+     * IS isInputMethodShown(). That makes VERIFICATION possible even where
+     * FORCING isn't, which is exactly what the native path needs: the field tap
+     * itself raises the keyboard (proven in a clean capture 2026-07-19), we only
+     * need to know whether it did.
+     *
+     * Best-effort: returns false if the method is absent or the call throws, and
+     * the caller treats false as "fall back to the relay" — so a wrong answer
+     * costs a relay page, never a dead keyboard.
+     */
+    override fun isImeShown(): Boolean {
+        return try {
+            val imm = getInputMethodManagerService() ?: run {
+                Log.w(TAG, "isImeShown: no IInputMethodManager"); return false
+            }
+            val m = imm.javaClass.methods.firstOrNull {
+                it.name == "isInputMethodShown" && it.parameterCount == 0
+            }
+            if (m == null) {
+                Log.w(
+                    TAG,
+                    "isImeShown: no isInputMethodShown() on IInputMethodManager. Methods: " +
+                        imm.javaClass.methods.filter { it.name.contains("shown", true) || it.name.contains("visible", true) }
+                            .joinToString { it.name + "(" + it.parameterTypes.joinToString { p -> p.simpleName } + ")" },
+                )
+                return false
+            }
+            val shown = runCatching { m.invoke(imm) as? Boolean }.getOrNull() ?: false
+            Log.d(TAG, "isImeShown -> $shown")
+            shown
+        } catch (t: Throwable) {
+            Log.w(TAG, "isImeShown failed", t); false
+        }
+    }
+
     // ─── Display system-decoration promotion (experimental) ─────────────
 
     /**
@@ -1551,6 +1632,57 @@ class ShellUserService : IShellService.Stub {
         runCatching { txClass.getMethod("close").invoke(tx) }
     }
 
+    /** Transaction-wrapped setDisplayProjection - the same primitive screenrecord
+     *  uses to map a layer stack into a destination rect on a display. Sibling of
+     *  [txSetDisplayLayerStack]; orientation is always 0 (the VD already matches
+     *  the panel's orientation). */
+    private fun txSetDisplayProjection(token: IBinder, src: Rect, dst: Rect) {
+        val txClass = Class.forName("android.view.SurfaceControl\$Transaction")
+        val tx = txClass.getConstructor().newInstance()
+        txClass.getMethod(
+            "setDisplayProjection",
+            IBinder::class.java, Int::class.javaPrimitiveType, Rect::class.java, Rect::class.java,
+        ).invoke(tx, token, 0, src, dst)
+        txClass.getMethod("apply").invoke(tx)
+        runCatching { txClass.getMethod("close").invoke(tx) }
+    }
+
+    /** Last non-identity projection src per glasses display, so stop can restore
+     *  the identity projection without the app passing sizes at teardown. */
+    private val mirrorProjectionSrc =
+        java.util.concurrent.ConcurrentHashMap<Int, Rect>()
+
+    /** Screen size / Side Mode under system mirror (spike 2026-07-23): scale and
+     *  position the mirrored picture INSIDE the compositor, so DRM keeps playing -
+     *  the frames never reach an app-owned surface. Full-rect dst = identity. */
+    override fun setMirrorProjection(
+        glassesDisplayId: Int, srcW: Int, srcH: Int,
+        dstLeft: Int, dstTop: Int, dstRight: Int, dstBottom: Int,
+    ): String {
+        val id = Binder.clearCallingIdentity()
+        val log = StringBuilder()
+        return try {
+            val sc = getSurfaceControlClass() ?: return "FAIL: no SurfaceControl"
+            val token = resolvePanelToken(sc, log) ?: return "FAIL: no panel token. [$log]"
+            val src = Rect(0, 0, srcW, srcH)
+            val dst = Rect(dstLeft, dstTop, dstRight, dstBottom)
+            txSetDisplayProjection(token, src, dst)
+            if (dst.left == 0 && dst.top == 0 && dst.right == srcW && dst.bottom == srcH) {
+                mirrorProjectionSrc.remove(glassesDisplayId)
+            } else {
+                mirrorProjectionSrc[glassesDisplayId] = src
+            }
+            val msg = "OK: projection src=${srcW}x$srcH dst=$dst. [$log]"
+            Log.w(TAG, "DIAG-PROJECTION: $msg")
+            msg
+        } catch (t: Throwable) {
+            val s = "EXCEPTION: ${t.javaClass.simpleName}: ${t.message} [$log]"
+            Log.w(TAG, "DIAG-PROJECTION: $s"); s
+        } finally {
+            Binder.restoreCallingIdentity(id)
+        }
+    }
+
     override fun startLayerStackMirror(glassesDisplayId: Int, vdDisplayId: Int): String {
         val id = Binder.clearCallingIdentity()
         val log = StringBuilder()
@@ -1591,6 +1723,13 @@ class ShellUserService : IShellService.Stub {
                 ?: return "SKIP: no saved layerStack for disp=$glassesDisplayId"
             val sc = getSurfaceControlClass() ?: return "FAIL: no SurfaceControl"
             val token = resolvePanelToken(sc, log) ?: return "FAIL: no panel token. [$log]"
+            // A projection outlives the layerStack retarget on the physical token,
+            // so a shrunken mirror would leave the RESTORED panel shrunken too.
+            // Reset to identity before handing the panel back.
+            mirrorProjectionSrc.remove(glassesDisplayId)?.let { src ->
+                runCatching { txSetDisplayProjection(token, src, Rect(src)) }
+                log.append("projectionReset; ")
+            }
             txSetDisplayLayerStack(token, original)
             val msg = "OK: restored panel layerStack=$original. [$log]"
             Log.w(TAG, "LAYERSTACK-MIRROR stop: $msg")
@@ -2295,8 +2434,16 @@ class ShellUserService : IShellService.Stub {
     @Volatile private var mouseFd: Int = -1
     @Volatile private var mouseWriteFd: Int = -1
     @Volatile private var mouseThread: Thread? = null
+    /** Reader threads for the captured device's SIBLING nodes (extra buttons /
+     *  keyboard half). Joined on stop - see stopMouseCapture. */
+    @Volatile private var mouseSibThreads: List<Thread> = emptyList()
 
-    override fun startMouseCapture(grab: Boolean, nativeLibDir: String?, writeEnd: ParcelFileDescriptor?): String {
+    override fun startMouseCapture(
+        grab: Boolean,
+        nativeLibDir: String?,
+        preferName: String?,
+        writeEnd: ParcelFileDescriptor?,
+    ): String {
         // One session at a time — tear down any prior capture first.
         stopMouseCapture()
         if (writeEnd == null) return "ERR no-pipe"
@@ -2304,11 +2451,12 @@ class ShellUserService : IShellService.Stub {
             runCatching { writeEnd.close() }
             return "ERR native-lib-not-loaded: ${NativeMouse.loadError}"
         }
-        val path = findMouseEventPath()
-        if (path == null) {
+        val dev = findMouseEventPath(preferName)
+        if (dev == null) {
             runCatching { writeEnd.close() }
             return "ERR no-mouse-found"
         }
+        val path = dev.path
         val fd = NativeMouse.nativeOpen(path)
         if (fd < 0) {
             runCatching { writeEnd.close() }
@@ -2319,31 +2467,83 @@ class ShellUserService : IShellService.Stub {
         val wfd = writeEnd.detachFd()
         mouseFd = fd
         mouseWriteFd = wfd
+
+        // SIBLING NODES (SH): grab the rest of the same physical device so its
+        // extra buttons reach the app instead of Android. Grab-only: observing
+        // a sibling WITHOUT the grab would double every button (we act AND
+        // Android acts), so a node that refuses the grab is skipped entirely.
+        // Only when the primary grab is on, for the same reason.
+        // All loops share ONE pipe: single 24-byte records are below PIPE_BUF,
+        // so concurrent writers never interleave a record. The LAST loop to
+        // end closes the write fd - closing it while a sibling still writes
+        // would hand a recycled fd number a stranger's data.
+        val sibFds = mutableListOf<Pair<Int, String>>()
+        if (grab && grabResult == 0) {
+            for (sib in findSiblingNodes(path)) {
+                val sfd = NativeMouse.nativeOpen(sib.path)
+                if (sfd < 0) {
+                    Log.w(TAG, "sibling open failed ${sib.path} errno=${-sfd}")
+                    continue
+                }
+                if (NativeMouse.nativeGrab(sfd) != 0) {
+                    Log.w(TAG, "sibling grab refused ${sib.path} (${sib.name}) — skipped")
+                    runCatching { NativeMouse.nativeUngrabClose(sfd) }
+                    continue
+                }
+                sibFds += sfd to sib.path
+                Log.i(TAG, "sibling grabbed ${sib.path} (${sib.name})")
+            }
+        }
+        val activeLoops = java.util.concurrent.atomic.AtomicInteger(1 + sibFds.size)
+        fun loopEnded() {
+            if (activeLoops.decrementAndGet() == 0) {
+                runCatching { android.os.ParcelFileDescriptor.adoptFd(wfd).close() }
+            }
+        }
+
         val t = Thread({
             val reason = runCatching { NativeMouse.nativeRunLoop(fd, wfd) }.getOrDefault(-1)
             Log.i(TAG, "mouse read loop ended reason=$reason")
             runCatching { NativeMouse.nativeUngrabClose(fd) }
-            runCatching { android.os.ParcelFileDescriptor.adoptFd(wfd).close() }
+            loopEnded()
             if (mouseFd == fd) { mouseFd = -1; mouseWriteFd = -1; mouseThread = null }
         }, "PortalPadMouseLoop")
         t.isDaemon = true
         mouseThread = t
         t.start()
+        mouseSibThreads = sibFds.map { (sfd, spath) ->
+            Thread({
+                val reason = runCatching { NativeMouse.nativeRunLoop(sfd, wfd) }.getOrDefault(-1)
+                Log.i(TAG, "sibling loop ended $spath reason=$reason")
+                runCatching { NativeMouse.nativeUngrabClose(sfd) }
+                loopEnded()
+            }, "PortalPadMouseSib").apply { isDaemon = true; start() }
+        }
 
         val grabStr = when {
             !grab -> "skipped"
             grabResult == 0 -> "OK"
             else -> "FAILED(errno=${-grabResult})"
         }
-        val status = "OK device=$path grab=$grabStr"
-        Log.i(TAG, "startMouseCapture → $status")
+        // The NAME is what the UI shows; the path stays for the log, where it
+        // is the useful identifier. Deliberately not shown to the user: eventN
+        // changes across reboots and re-pairings, so presenting it invites
+        // treating an unstable number as the device's identity.
+        val status = "OK device=$path name=${dev.name} grab=$grabStr"
+        Log.i(TAG, "startMouseCapture → $status (nodes=${1 + sibFds.size})")
         return status
     }
 
     override fun stopMouseCapture() {
-        if (mouseFd == -1 && mouseThread == null) return
+        if (mouseFd == -1 && mouseThread == null && mouseSibThreads.isEmpty()) return
         runCatching { NativeMouse.nativeStop() }
         runCatching { mouseThread?.join(500) }
+        // Join the sibling loops too. nativeRunLoop resets the shared stop flag
+        // on ENTRY, so a fast stop->start could otherwise resurrect a sibling
+        // loop mid-poll - it would keep its grab and the new session's grab on
+        // that node would fail, silently losing the extra buttons.
+        mouseSibThreads.forEach { runCatching { it.join(400) } }
+        mouseSibThreads = emptyList()
         mouseThread = null
         mouseFd = -1
         mouseWriteFd = -1
@@ -2356,9 +2556,10 @@ class ShellUserService : IShellService.Stub {
      * SELinux policy denies the shell domain read access to that proc file (it
      * returns EACCES), while `getevent` is permitted. A mouse advertises REL_X and
      * REL_Y; keyboards and touchpads don't, so requiring both cleanly selects the
-     * pointer node of a combo keyboard+mouse device (leaving the keyboard node
-     * ungrabbed). The eventN number isn't stable across reboots, so we always
-     * resolve it fresh.
+     * pointer node of a combo keyboard+mouse device. (The device's OTHER nodes
+     * are no longer left ungrabbed - startMouseCapture grabs the siblings too,
+     * see findSiblingNodes.) The eventN number isn't stable across reboots, so
+     * we always resolve it fresh.
      *
      * `getevent -pl` output looks like:
      *   add device 1: /dev/input/event12
@@ -2367,7 +2568,23 @@ class ShellUserService : IShellService.Stub {
      *       KEY (0001): BTN_MOUSE  BTN_RIGHT  BTN_MIDDLE
      *       REL (0002): REL_X  REL_Y  REL_WHEEL  REL_WHEEL_HI_RES
      */
-    private fun findMouseEventPath(): String? {
+    /** A pointer device: its node, and the name a human would recognise. */
+    private data class PointerDev(val path: String, val name: String)
+
+    /**
+     * Every pointer device, plus a count of the input devices that are NOT
+     * pointers.
+     *
+     * ONE definition of "pointer" — REL_X and REL_Y — shared by the picker and
+     * by capture. That filter is a safety boundary, not a convenience: /dev/input
+     * also carries the touchscreen and the power and volume keys, and EVIOCGRAB
+     * on a touchscreen takes exclusive access to it and leaves the phone
+     * unresponsive to touch. A touchscreen reports ABS, never REL, so requiring
+     * REL excludes it by construction. Widening this to "also allow ABS" would
+     * make a true multi-touch trackpad selectable and the touchscreen selectable
+     * in the same stroke.
+     */
+    private fun listPointers(): Pair<List<PointerDev>, Int> {
         val out = runCatching {
             val p = ProcessBuilder("getevent", "-pl")
                 .redirectErrorStream(true)
@@ -2375,32 +2592,157 @@ class ShellUserService : IShellService.Stub {
             val text = p.inputStream.bufferedReader().readText()
             runCatching { p.waitFor() }
             text
-        }.getOrNull() ?: return null
+        }.getOrNull() ?: return Pair(emptyList(), 0)
 
+        val found = mutableListOf<PointerDev>()
+        var others = 0
         var curPath: String? = null
+        var curName = ""
         var curHasRelX = false
         var curHasRelY = false
 
-        fun matches(): String? =
-            if (curPath != null && curHasRelX && curHasRelY) curPath else null
+        fun finish() {
+            val path = curPath ?: return
+            if (curHasRelX && curHasRelY) {
+                found += PointerDev(path, curName.ifBlank { path.substringAfterLast('/') })
+            } else {
+                others++
+            }
+        }
 
         for (raw in out.lineSequence()) {
             val line = raw.trim()
             val dev = Regex("add device \\d+:\\s*(/dev/input/event\\d+)").find(line)
             if (dev != null) {
-                // New device block starts — check the one we just finished.
-                matches()?.let { return it }
+                finish()
                 curPath = dev.groupValues[1]
+                curName = ""
                 curHasRelX = false
                 curHasRelY = false
                 continue
             }
-            if (curPath != null && line.startsWith("REL")) {
+            if (curPath == null) continue
+            // name:     "Logitech M720"
+            Regex("^name:\\s*\"(.*)\"$").find(line)?.let { curName = it.groupValues[1] }
+            if (line.startsWith("REL")) {
                 if (line.contains("REL_X")) curHasRelX = true
                 if (line.contains("REL_Y")) curHasRelY = true
             }
         }
-        return matches()
+        finish()
+        return Pair(found, others)
+    }
+
+    override fun listPointerDevices(): String {
+        val (devs, others) = listPointers()
+        val sb = StringBuilder()
+        for (d in devs) sb.append(d.path.substringAfterLast('/')).append('\t').append(d.name).append('\n')
+        sb.append("OTHER\t").append(others)
+        return sb.toString()
+    }
+
+    /** The device to capture: [preferName] if it is present, else the first
+     *  pointer found. Falling back rather than failing keeps a mouse working
+     *  when the preferred one is simply switched off. */
+    private fun findMouseEventPath(preferName: String?): PointerDev? {
+        val (devs, _) = listPointers()
+        if (devs.isEmpty()) return null
+        if (!preferName.isNullOrBlank()) {
+            devs.firstOrNull { it.name == preferName }?.let { return it }
+        }
+        return devs.first()
+    }
+
+    // ─── Sibling nodes (whole-device capture, SH 2026-07-24) ────────────────
+    // A physical mouse/trackpad is often SEVERAL /dev/input nodes: the pointer,
+    // plus separate nodes for its extra buttons / keyboard half / consumer
+    // keys. Capturing only the pointer node left those buttons with Android -
+    // SH's "Back" side button backed them out of the settings page instead of
+    // being learnable. Grabbing every node of the same physical device routes
+    // ALL of its input through PortalPad while captured.
+
+    /** One /dev/input node with identity + capability details (getevent -p -i -l). */
+    private data class InputNode(
+        val path: String,
+        val name: String,
+        val location: String, // phys: BT = adapter MAC (shared!), USB = port path
+        val uniq: String,     // BT = the device's own MAC - the real identity
+        val hasKey: Boolean,
+        val hasAbs: Boolean,
+    )
+
+    private fun listInputNodes(): List<InputNode> {
+        val out = runCatching {
+            val p = ProcessBuilder("getevent", "-p", "-i", "-l")
+                .redirectErrorStream(true)
+                .start()
+            val text = p.inputStream.bufferedReader().readText()
+            runCatching { p.waitFor() }
+            text
+        }.getOrNull() ?: return emptyList()
+        val nodes = mutableListOf<InputNode>()
+        var path: String? = null
+        var name = ""
+        var location = ""
+        var uniq = ""
+        var hasKey = false
+        var hasAbs = false
+        fun finish() {
+            val pth = path ?: return
+            nodes += InputNode(
+                pth, name.ifBlank { pth.substringAfterLast('/') },
+                location, uniq, hasKey, hasAbs,
+            )
+        }
+        for (raw in out.lineSequence()) {
+            val line = raw.trim()
+            val dev = Regex("add device \\d+:\\s*(/dev/input/event\\d+)").find(line)
+            if (dev != null) {
+                finish()
+                path = dev.groupValues[1]
+                name = ""; location = ""; uniq = ""
+                hasKey = false; hasAbs = false
+                continue
+            }
+            if (path == null) continue
+            Regex("^name:\\s*\"(.*)\"$").find(line)?.let { name = it.groupValues[1] }
+            Regex("^location:\\s*\"(.*)\"$").find(line)?.let { location = it.groupValues[1] }
+            Regex("^id:\\s*\"(.*)\"$").find(line)?.let { uniq = it.groupValues[1] }
+            if (line.startsWith("KEY")) hasKey = true
+            if (line.startsWith("ABS")) hasAbs = true
+        }
+        finish()
+        return nodes
+    }
+
+    /**
+     * Event paths of [primaryPath]'s sibling nodes worth grabbing.
+     *
+     * Identity: same non-blank uniq (Bluetooth: the device's own MAC). USB
+     * fallback: same location prefix before "/input" (one port, several
+     * interfaces). BT deliberately gets NO location fallback - phys there is
+     * the phone's adapter MAC, shared by every BT device, and matching on it
+     * would grab an unrelated keyboard.
+     *
+     * Filters: must report KEY (a node with no keys has no buttons to give
+     * us) and must NOT report ABS - EVIOCGRAB on the touchscreen leaves the
+     * phone unresponsive, so ABS nodes are structurally off limits here, the
+     * same boundary listPointers() draws.
+     */
+    private fun findSiblingNodes(primaryPath: String): List<InputNode> {
+        val all = listInputNodes()
+        val primary = all.firstOrNull { it.path == primaryPath } ?: return emptyList()
+        val usbPrefix = primary.location.substringBefore("/input").trim()
+        return all.filter { n ->
+            n.path != primaryPath &&
+                n.hasKey && !n.hasAbs &&
+                when {
+                    primary.uniq.isNotBlank() -> n.uniq == primary.uniq
+                    usbPrefix.isNotBlank() && primary.location.contains("/input") ->
+                        n.location.substringBefore("/input").trim() == usbPrefix
+                    else -> false
+                }
+        }
     }
 
     companion object {

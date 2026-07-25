@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +40,7 @@ import com.portalpad.app.service.PortalPadForegroundService
 import com.portalpad.app.ui.theme.AbAccent
 import com.portalpad.app.ui.theme.AbOnSurface
 import com.portalpad.app.ui.theme.AbOnSurfaceDim
+import com.portalpad.app.ui.theme.AbOnSurfaceMuted
 import com.portalpad.app.ui.theme.AbPrimary
 import com.portalpad.app.ui.theme.AbPrimaryBright
 import com.portalpad.app.ui.theme.AbSurface
@@ -46,6 +49,7 @@ import com.portalpad.app.ui.theme.AbSurfaceVariant
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.launch
 
 /**
  * Radial window-actions menu for the trackpad / air-mouse interface, opened by
@@ -74,12 +78,24 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
     }
     val hasMaximized = snap.hasMaximized
     val hasSession = session?.windows?.isNotEmpty() == true
+    // Windows a maximize could still act on. Same gate the top bar uses: with
+    // every open window already maximized, the slot dims instead of offering a
+    // maximize that would do nothing.
+    val maximizable = snap.tasks.count {
+        it.visible &&
+            !it.packageName.contains("launcher", ignoreCase = true) &&
+            !it.packageName.contains("nexuslauncher", ignoreCase = true) &&
+            it.packageName != "com.portalpad.app" &&
+            it.taskId != snap.maximizedId &&
+            !app.freeform.isMaximizedPackage(it.packageName)
+    }
 
     fun isLive(id: String): Boolean = when (id) {
         "arrangeEvenly", "arrangeInOrder", "stack" -> count >= 2
         "restoreSession" -> hasSession
         "restoreFreeform" -> hasMaximized
-        else -> count >= 1 // minimize, maximize, closeAll
+        "maximize" -> maximizable >= 1
+        else -> count >= 1 // minimize, closeAll
     }
 
     var armed by remember { mutableStateOf<String?>(null) }
@@ -128,6 +144,116 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // Mode exit, ABOVE the wheel rather than a slot on it, on purpose:
+                // the ring/arch angles mirror each other by design, every slot is a
+                // window operation while this changes what the whole wheel means,
+                // and wheel slots need a tap-to-arm before their label shows - wrong
+                // for an action that closes every window. A labelled pill explains
+                // itself before committing. Styled as a CONTROL (elevated fill,
+                // bright border, ripple) so it cannot be confused with the
+                // informational count pill below, which is flat and inert.
+                // Desktop-only by construction: the wheel opens from the Arrange
+                // pill, which only renders in desktop mode, so the destination is
+                // always theater. The display's top bar is the two-way switch.
+                var confirmTheater by remember { mutableStateOf(false) }
+                val prefScope = rememberCoroutineScope()
+                Box(
+                    Modifier
+                        // Extra bottom margin: 16 on top of the column's spacedBy(8)
+                        // = a 24dp gap, triple the pill-to-pill rhythm (SH's spec).
+                        // Same idea as the top bar's separator group: the mode
+                        // switch is a different category from the window actions,
+                        // and the distance says so.
+                        .padding(bottom = 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(AbSurfaceElevated)
+                        .border(1.dp, AbPrimaryBright.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            PortalPadApp.instance.injector.buzz(longPress = false)
+                            confirmTheater = true
+                        }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Icon(
+                            painter = androidx.compose.ui.res.painterResource(
+                                com.portalpad.app.R.drawable.ic_mode_theater,
+                            ),
+                            contentDescription = null,
+                            tint = AbOnSurface,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            "  Switch to theater mode",
+                            color = AbOnSurface,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (confirmTheater) {
+                    androidx.compose.material3.AlertDialog(
+                        modifier = Modifier.border(
+                            1.dp,
+                            com.portalpad.app.ui.theme.AbPrimaryDim,
+                            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                        ),
+                        onDismissRequest = { confirmTheater = false },
+                        title = { Text("Switch to theater mode?") },
+                        text = {
+                            androidx.compose.foundation.layout.Column {
+                                Text(
+                                    "Theater mode shows one app at a time, filling the external display.",
+                                    color = AbOnSurface,
+                                )
+                                androidx.compose.foundation.layout.Spacer(
+                                    androidx.compose.ui.Modifier.height(8.dp),
+                                )
+                                Text(
+                                    "This closes anything open on the external display. " +
+                                        "Reopen apps from the dock afterward.",
+                                    color = AbOnSurfaceMuted,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(onClick = {
+                                confirmTheater = false
+                                android.util.Log.i(
+                                    "TrackpadActivity",
+                                    "MODE-SWITCH wheel: confirmed (toDesktop=false); writing pref",
+                                )
+                                // Write FIRST, dismiss on completion. onDismiss()
+                                // removes this composable, which cancels
+                                // rememberCoroutineScope - dismissing first could
+                                // cancel the write mid-flight and silently leave the
+                                // mode unchanged (the exact no-op the top bar's
+                                // scope-null log exists to catch).
+                                prefScope.launch {
+                                    runCatching {
+                                        PortalPadApp.instance.prefs.setBool(
+                                            com.portalpad.app.data.PreferencesRepository.Keys.DESKTOP_MODE_ENABLED,
+                                            false,
+                                        )
+                                    }.onSuccess {
+                                        android.util.Log.i("TrackpadActivity", "MODE-SWITCH wheel: pref write done")
+                                    }.onFailure {
+                                        android.util.Log.w("TrackpadActivity", "MODE-SWITCH wheel: pref write FAILED: ${it.message}")
+                                    }
+                                    // Leaving desktop mode makes the wheel stale: its
+                                    // opener (the Arrange pill) disappears with the mode.
+                                    onDismiss()
+                                }
+                            }) { Text("Continue") }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(onClick = { confirmTheater = false }) {
+                                Text("Cancel")
+                            }
+                        },
+                    )
+                }
+
                 // Window-count header above the wheel.
                 Box(
                     Modifier
@@ -140,9 +266,15 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                 }
 
                 // The wheel: center + upper ring (4) + lower size-arch (3).
+                // 250dp, not 268: content reaches 125dp from center (104 slot
+                // radius + 26 half-slot), so 268 left ~9dp of invisible padding
+                // above the top slots. That stacked on the column's spacedBy(8)
+                // and made the count-pill-to-wheel gap read ~17dp while the pill
+                // gaps were 8dp (visible in SH's screenshot). Compose does not
+                // clip children, so an exact-fit box is safe.
                 Box(
                     Modifier
-                        .size(268.dp)
+                        .size(250.dp)
                         .pointerInput(Unit) { detectTapGestures { } },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -159,6 +291,7 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                                     y = (RING_RADIUS * sin(rad)).toFloat().dp,
                                 ),
                             onTap = { tap(id) },
+                            iconRes = ICONS[id],
                         )
                     }
                     ARCH.forEach { (id, glyph, angle) ->
@@ -174,6 +307,7 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                                     y = (ARCH_RADIUS * sin(rad)).toFloat().dp,
                                 ),
                             onTap = { tap(id) },
+                            iconRes = ICONS[id],
                         )
                     }
                     // Center: arrange evenly (one tap).
@@ -197,6 +331,9 @@ private fun WheelSlot(
     armed: Boolean,
     modifier: Modifier,
     onTap: () -> Unit,
+    // Drawn vector face; when set it replaces the font glyph. Same icons the top
+    // bar uses (see ICONS), so an action has one picture on both surfaces.
+    iconRes: Int? = null,
 ) {
     val src = remember { MutableInteractionSource() }
     var m = modifier
@@ -210,7 +347,16 @@ private fun WheelSlot(
         )
     if (live) m = m.clickable(interactionSource = src, indication = null) { onTap() }
     Box(m.alpha(if (live) 1f else 0.3f), contentAlignment = Alignment.Center) {
-        Text(glyph, color = AbOnSurface, fontSize = 22.sp)
+        if (iconRes != null) {
+            androidx.compose.material3.Icon(
+                painter = androidx.compose.ui.res.painterResource(iconRes),
+                contentDescription = null,
+                tint = AbOnSurface,
+                modifier = Modifier.size(24.dp),
+            )
+        } else {
+            Text(glyph, color = AbOnSurface, fontSize = 22.sp)
+        }
     }
 }
 
@@ -252,7 +398,17 @@ private fun LabelPill(armed: String?) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (meta != null) {
-                Text(meta.first, color = AbAccent, fontSize = 16.sp)
+                val iconRes = armed?.let { ICONS[it] }
+                if (iconRes != null) {
+                    androidx.compose.material3.Icon(
+                        painter = androidx.compose.ui.res.painterResource(iconRes),
+                        contentDescription = null,
+                        tint = AbAccent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                } else {
+                    Text(meta.first, color = AbAccent, fontSize = 16.sp)
+                }
                 Text(
                     "${meta.second}  \u2014  tap again",
                     color = AbAccent,
@@ -289,6 +445,17 @@ private val ARCH = listOf(
 private const val RING_RADIUS = 104.0
 private const val ARCH_RADIUS = 104.0
 
+// Slots with a drawn vector face instead of a font glyph. Same drawables the top
+// bar uses, so an action has ONE picture on both surfaces. Only genuinely cryptic
+// glyphs earn an icon; universal symbols (minus, cross, arrows) stay as text.
+// No entry for "maximize" on purpose: a drawn mirror of unmaximize differed only
+// in arrow direction and the two were too easy to confuse (tried, reverted
+// 2026-07-22). The glyph-vs-icon contrast is what keeps the pair readable.
+private val ICONS = mapOf(
+    "restoreFreeform" to com.portalpad.app.R.drawable.ic_window_unmaximize,
+    "windowTopBar" to com.portalpad.app.R.drawable.ic_window_titlebar,
+)
+
 private val META = mapOf(
     "arrangeEvenly" to Pair("\u2637", "Arrange evenly"),
     "arrangeInOrder" to Pair("\u229E", "Arrange in order"),
@@ -298,5 +465,7 @@ private val META = mapOf(
     "minimize" to Pair("\u2212", "Minimize"),
     "restoreFreeform" to Pair("\u2750", "Unmaximize"),
     "maximize" to Pair("\u26F6", "Maximize"),
-    "windowTopBar" to Pair("\u25AD", "Window top bar"),
+    // Matches the top bar's label for the same action. "Window top bar" read as
+    // the bar the button sits on rather than the window's own caption.
+    "windowTopBar" to Pair("\u25AD", "Show or hide window title bar"),
 )

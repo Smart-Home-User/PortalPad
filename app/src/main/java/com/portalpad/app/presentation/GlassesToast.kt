@@ -127,7 +127,9 @@ object GlassesToast {
                     background = GradientDrawable().apply {
                         cornerRadius = 24f * density
                         setColor("#F21B1B20".toColorInt())
-                        setStroke((2 * density).toInt(), "#40FFFFFF".toColorInt())
+                        // Violet like every other display popup (SH); the
+                        // titled card keeps its deliberate amber warning stroke.
+                        setStroke((2 * density).toInt(), "#5B3CAA".toColorInt())
                     }
                     elevation = 24f * density
                 }

@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -334,6 +335,11 @@ class TaskbarOverlay(
     ) {
         val pm = com.portalpad.app.PortalPadApp.instance.packageManager
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = onDismiss,
             containerColor = Color(0xFF1A1A20),
             title = {

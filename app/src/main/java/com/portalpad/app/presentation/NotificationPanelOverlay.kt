@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
@@ -455,10 +456,16 @@ class NotificationPanelOverlay(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+                // Border + row dividers derived from onStrong (already flipped
+                // for the panel's light/dark theme), so they stay legible either
+                // way (SH: display-side menus get the same chrome as the phone).
+                val notifHairline = com.portalpad.app.ui.common.adaptiveHairline(onStrong)
                 androidx.compose.material3.DropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
-                    modifier = Modifier.background(frost),
+                    modifier = Modifier
+                        .background(frost)
+                        .border(1.dp, notifHairline, RoundedCornerShape(4.dp)),
                 ) {
                     androidx.compose.material3.DropdownMenuItem(
                         text = { Text("Open app", color = onStrong) },
@@ -469,6 +476,7 @@ class NotificationPanelOverlay(
                         },
                     )
                     item.actions.forEach { action ->
+                        androidx.compose.material3.HorizontalDivider(color = notifHairline)
                         androidx.compose.material3.DropdownMenuItem(
                             text = { Text(action.title, color = onStrong) },
                             onClick = {
@@ -478,6 +486,7 @@ class NotificationPanelOverlay(
                         )
                     }
                     if (item.dismissable) {
+                        androidx.compose.material3.HorizontalDivider(color = notifHairline)
                         androidx.compose.material3.DropdownMenuItem(
                             text = { Text("Dismiss", color = AbPrimaryBright) },
                             onClick = {

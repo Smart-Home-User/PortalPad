@@ -413,6 +413,11 @@ class PortalPadForegroundService : Service() {
             // opted in. Delayed so the display finishes setting up (injector
             // displayId assigned) before discovery runs.
             runCatching {
+                android.util.Log.i(
+                    "BtMouseController",
+                    "ARM-TIMING displayAdded($displayId) at ${android.os.SystemClock.uptimeMillis()}" +
+                        " -> autoArm scheduled in 1500ms",
+                )
                 (applicationContext as? PortalPadApp)?.btMouse?.maybeAutoArm(delayMs = 1500L)
             }
             if (isFlap) {
@@ -496,6 +501,24 @@ class PortalPadForegroundService : Service() {
                 val dt = android.os.SystemClock.uptimeMillis() - t0
                 if (dt > 50) Log.w(TAG, "DISC-STEP $name took ${dt}ms")
                 else Log.d(TAG, "DISC-STEP $name ${dt}ms")
+            }
+            // Release the external mouse. Without this the capture had no display
+            // awareness at all: the device stayed exclusively grabbed and kept
+            // injecting at a displayId that was dead or had fallen back to the
+            // phone. The user's opt-in is preserved, so a replug auto-arms again.
+            discStep("releaseExternalMouse") {
+                (applicationContext as? PortalPadApp)?.btMouse?.onExternalDisplayGone()
+            }
+            // Dismiss PortalPad's own keyboards - display-dependent UI dies with
+            // the display (SH). Also fixes the layering complaint: the floating
+            // keyboard is a window ABOVE the activity, so it covered the
+            // disconnect banner; with the keyboard gone there is nothing to
+            // cover it. (The relay page already auto-finishes separately.)
+            discStep("dismissKeyboards") {
+                mainHandler.post {
+                    runCatching { com.portalpad.app.presentation.FloatingKeyboardOverlay.dismiss() }
+                    runCatching { com.portalpad.app.presentation.ExternalKeyboardProbe.dismiss() }
+                }
             }
             // Reset IME policy before tearing down so a dangling policy on the
             // departing display can't strand the phone keyboard.
@@ -720,6 +743,9 @@ class PortalPadForegroundService : Service() {
                                         virtualDisplaySession.startSystemMirror(gid, vd)
                                     }.getOrDefault(false)
                                     Log.w(TAG, "panel-feed: re-applied mirror retarget after wake @${d}ms (ok=$ok)")
+                                    // Wake re-target = same rule as every mirror start:
+                                    // push the current screen-size numbers with it.
+                                    if (ok) reapplyScreenTransform()
                                 }
                             }, d)
                         }
@@ -899,11 +925,11 @@ class PortalPadForegroundService : Service() {
                             com.portalpad.app.data.SideCorner.BR,
                             -> -1f
                         }
-                        vdMirror?.setScreenTransform(s, ox, oy)
+                        applyScreenTransform(s, ox, oy)
                     } else {
                         // Side Mode off: the normal centered Screen size control.
                         val s = pct.coerceIn(50, 100) / 100f
-                        vdMirror?.setScreenTransform(s, 0f, 0f)
+                        applyScreenTransform(s, 0f, 0f)
                     }
                 }
         }
@@ -1051,7 +1077,24 @@ class PortalPadForegroundService : Service() {
         // without needing a click first.
         scope.launch {
             app.prefs.bool(PreferencesRepository.Keys.IME_ON_EXTERNAL, default = false)
-                .collectLatest { app.injector.repinImePolicy(aggressive = false) }
+                .collectLatest { onExternal ->
+                    // ORDER MATTERS — set the mirror FIRST, then re-pin.
+                    //
+                    // repinImePolicy() computes `policy = if (imeOnExternalEnabled) 0
+                    // else 1` from the volatile mirror, and PortalPadApp collects the
+                    // same pref into that mirror on a DIFFERENT scope. Nothing ordered
+                    // the two, so this collector could re-pin using the OLD value and
+                    // then never correct itself: imePolicyApplied[display] == policy
+                    // makes every later repin a no-op. Symptom (reported 2026-07-19):
+                    // switching from "external display" to "direct" left the IME still
+                    // routed to the external display, so tapping a field raised no
+                    // keyboard on the phone at all — and switching back left the
+                    // external-display keyboard behaving oddly. It was latent while the
+                    // old segmented control changed this pref rarely; the keyboard
+                    // dropdown changes it often, which made it constant.
+                    app.injector.imeOnExternalEnabled = onExternal
+                    app.injector.repinImePolicy(aggressive = false)
+                }
         }
         // Mirror the experimental auto-open-relay toggle into a volatile flag the
         // poll loop reads each tick, and start the (idle-cheap) poller.
@@ -1184,6 +1227,9 @@ class PortalPadForegroundService : Service() {
                     // freeform off orphans them (no taskbar/top bar to manage them).
                     // The UI shows a confirm before this runs. Closing is hardened
                     // with a second pass for any window that survives the first close.
+                    // MODE-SWITCH: same grep prefix as the top bar's confirm path, so
+                    // one search shows tap → write → this teardown → refresh.
+                    Log.i(TAG, "MODE-SWITCH service: teardown begin (desktopMode=$enabled)")
                     runCatching {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             if (enabled) {
@@ -1202,6 +1248,7 @@ class PortalPadForegroundService : Service() {
                     }
                     dismissDock()
                     refreshExternalDisplay(force = true, trigger = "DESKTOP_MODE")
+                    Log.i(TAG, "MODE-SWITCH service: teardown end, refresh queued (desktopMode=$enabled)")
                 }
         }
         // Re-anchor the dock when its position changes (BOTTOM/TOP/LEFT/RIGHT).
@@ -1295,10 +1342,7 @@ class PortalPadForegroundService : Service() {
                     snap.windows.any { it.taskId <= 0 || it.taskId in liveIds }
                 }
             }.getOrDefault(false)
-            val vdDisp = if (!hasSavedLayout) null else runCatching {
-                val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
-                dm?.getDisplay(app.injector.displayId)
-            }.getOrNull()
+            val vdDisp = if (!hasSavedLayout) null else restoreCoverDisplay()
             vdDisp?.let {
                 com.portalpad.app.presentation.RestoreCover.showRestoring(applicationContext, it)
             }
@@ -1505,10 +1549,7 @@ class PortalPadForegroundService : Service() {
             // Same cover the flap recovery uses — so a popup-triggered restore
             // also hides the brief fullscreen shuffle on the glasses. Renders on
             // the VD (injector display), not the physical display id.
-            val vdDisp = runCatching {
-                val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
-                dm?.getDisplay(app.injector.displayId)
-            }.getOrNull()
+            val vdDisp = restoreCoverDisplay()
             vdDisp?.let {
                 com.portalpad.app.presentation.RestoreCover.showRestoring(applicationContext, it)
             }
@@ -1552,6 +1593,13 @@ class PortalPadForegroundService : Service() {
         runCatching { sessionWakeLock?.let { if (it.isHeld) it.release() } }
         sessionWakeLock = null
         runCatching { unregisterReceiver(screenStateReceiver) }
+        // Release the external-mouse capture with the session (SH): with the
+        // service stopped the mouse must belong to Android again - no cursor
+        // driving, no mapped-button mode toggling (both kept working after
+        // Stop because the capture lives in the app process + shell service,
+        // neither of which dies with this service). The Enable pref is
+        // untouched, so the next session re-arms via the display/BT hooks.
+        runCatching { (applicationContext as PortalPadApp).btMouse.disable() }
         // Widget overlay hardening: tear the layer down and clear its injector
         // flags on service death — a leaked cursorOverWidgetOverlay eats every
         // right-click and leaked edit rects hijack the resize cursor, and this
@@ -1776,6 +1824,74 @@ class PortalPadForegroundService : Service() {
         }
     }
 
+    /**
+     * Route the screen-size / Side-Mode transform to whichever engine owns the
+     * display right now: the GL quad in the overlay pipeline, or a compositor
+     * display projection under system mirror (spike 2026-07-23). Same numbers,
+     * second engine - the projection path is DRM-safe because the frames never
+     * leave SurfaceFlinger, which is the whole reason the GL engine could not
+     * serve mirror mode. Grep DIAG-PROJECTION for the shell side's verdict.
+     */
+    private fun applyScreenTransform(s: Float, ox: Float, oy: Float) {
+        if (!mirrorModeActive) {
+            vdMirror?.setScreenTransform(s, ox, oy)
+            return
+        }
+        val gid = systemMirrorGlassesId.takeIf { it >= 0 } ?: return
+        val vdId = systemMirrorVdId.takeIf { it >= 0 } ?: return
+        val panel = runCatching { displayManager.getDisplay(gid) }.getOrNull() ?: return
+        val vd = runCatching { displayManager.getDisplay(vdId) }.getOrNull()
+        val pm = android.util.DisplayMetrics().also { @Suppress("DEPRECATION") panel.getRealMetrics(it) }
+        val sm = android.util.DisplayMetrics().also { @Suppress("DEPRECATION") (vd ?: panel).getRealMetrics(it) }
+        val w = pm.widthPixels
+        val h = pm.heightPixels
+        val dw = (s * w).toInt().coerceIn(1, w)
+        val dh = (s * h).toInt().coerceIn(1, h)
+        // Same mapping the GL quad uses: (ox, oy) are clip-space center offsets
+        // with +y = up, so corner math stays identical between the two engines.
+        val left = (((ox + 1f) / 2f) * w - dw / 2f).toInt().coerceIn(0, w - dw)
+        val top = ((1f - (oy + 1f) / 2f) * h - dh / 2f).toInt().coerceIn(0, h - dh)
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val res = runCatching {
+                virtualDisplaySession.setMirrorProjection(
+                    gid, sm.widthPixels, sm.heightPixels,
+                    android.graphics.Rect(left, top, left + dw, top + dh),
+                )
+            }.getOrElse { "threw: ${it.message}" }
+            Log.w(TAG, "DIAG-PROJECTION apply s=$s ox=$ox oy=$oy dst=($left,$top,${left + dw},${top + dh}) -> $res")
+        }
+    }
+
+    /** Re-push the CURRENT screen-size / Side-Mode numbers to the active engine.
+     *  Called when system mirror (re)starts - the transform collector only fires
+     *  on pref changes, so a pipeline swap would otherwise show the mirror at
+     *  identity until the next slider touch. Mirrors the color re-apply in
+     *  AirGlassesSession.startSystemMirror. Corner math duplicated from the
+     *  collector above - keep the two in sync. */
+    private fun reapplyScreenTransform() {
+        val a = applicationContext as PortalPadApp
+        runCatching {
+            val pct = kotlinx.coroutines.runBlocking { a.prefs.screenSizePct.first() }
+            val cfg = kotlinx.coroutines.runBlocking { a.prefs.sideModeConfig.first() }
+            val iface = kotlinx.coroutines.runBlocking { a.prefs.activeSideInterface.first() }
+            val si = cfg.forInterface(iface)
+            if (si.enabled) {
+                val s = si.sizeFor(si.corner).coerceIn(40, 90) / 100f
+                val ox = (1f - s) * when (si.corner) {
+                    com.portalpad.app.data.SideCorner.TL, com.portalpad.app.data.SideCorner.BL -> -1f
+                    com.portalpad.app.data.SideCorner.TR, com.portalpad.app.data.SideCorner.BR -> 1f
+                }
+                val oy = (1f - s) * when (si.corner) {
+                    com.portalpad.app.data.SideCorner.TL, com.portalpad.app.data.SideCorner.TR -> 1f
+                    com.portalpad.app.data.SideCorner.BL, com.portalpad.app.data.SideCorner.BR -> -1f
+                }
+                applyScreenTransform(s, ox, oy)
+            } else {
+                applyScreenTransform(pct.coerceIn(50, 100) / 100f, 0f, 0f)
+            }
+        }
+    }
+
     private fun setPanelFeed(toMirror: Boolean, trigger: String): Boolean {
         val app = applicationContext as PortalPadApp
         if (!virtualDisplaySession.isActive) return false
@@ -1801,7 +1917,12 @@ class PortalPadForegroundService : Service() {
                 val ok = runCatching {
                     virtualDisplaySession.startSystemMirror(gid, vdId)
                 }.getOrDefault(false)
-                if (ok) Log.w(TAG, "panel-feed: setPanelFeed($trigger) retargeted glasses=$gid → vd=$vdId")
+                if (ok) {
+                    Log.w(TAG, "panel-feed: setPanelFeed($trigger) retargeted glasses=$gid → vd=$vdId")
+                    // The transform collector only fires on pref changes; push the
+                    // current screen-size/Side-Mode numbers into the new engine now.
+                    reapplyScreenTransform()
+                }
                 else Log.w(TAG, "panel-feed: setPanelFeed($trigger) retarget FAILED glasses=$gid vd=$vdId")
             }
             // Standalone HUD + fps poll — same as the reconcile's mirror block
@@ -1842,6 +1963,13 @@ class PortalPadForegroundService : Service() {
                     external,
                     onSurfaceReady = { surf ->
                         virtualDisplaySession.bindMirrorSurface(surf)
+                        // GL engine coming up: push the current screen-size numbers.
+                        // Historically this was healed by ACCIDENT - DataStore
+                        // re-emits on ANY pref write, so the transform collector
+                        // re-fired whenever something unrelated persisted and size
+                        // 'came back'. Deterministic now. No-ops harmlessly if the
+                        // renderer isn't ready yet (collector still covers it).
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) { reapplyScreenTransform() }
                         // A static VD pushes no new frames into the fresh surface
                         // (the mirror only swaps on onFrameAvailable), so an idle
                         // session would sit on the mirror's black init frame until
@@ -2319,6 +2447,12 @@ class PortalPadForegroundService : Service() {
                 ?: overlayDisplay
             shizukuWarningOverlay = com.portalpad.app.presentation.ShizukuWarningOverlay(
                 this, physicalDisplay,
+                // Soft notices (chip + toast) go where the user actually LOOKS:
+                // under system mirror the physical display's own windows are
+                // masked by the mirrored session (SH saw nothing while the log
+                // said "chip shown"), and the app-owned session this path
+                // serves survives Shizuku dying anyway.
+                softDisplay = overlayDisplay,
             ).also { it.show() }
         } catch (t: Throwable) {
             Log.w(TAG, "ShizukuWarningOverlay attach failed", t)
@@ -2874,6 +3008,12 @@ class PortalPadForegroundService : Service() {
                     }.getOrDefault(false)
                     if (ok) Log.w(TAG, "panel-feed: system mirror retargeted glasses=$gid → vd=$vdId")
                     else Log.w(TAG, "panel-feed: system mirror retarget failed (async) glasses=$gid vd=$vdId")
+                    // THIS is the replug path (display connect logs come from here),
+                    // and it must push the screen-size numbers itself: SH's replug
+                    // started full-size and only snapped to the set size when an
+                    // unrelated pref write (last-foreground-app on app launch) made
+                    // the transform collector re-fire. Deterministic, not accidental.
+                    if (ok) reapplyScreenTransform()
                 }
                 // Performance overlay (standalone on the VD) + background
                 // SurfaceFlinger fps poll — also off the main thread.
@@ -2925,6 +3065,13 @@ class PortalPadForegroundService : Service() {
                     external,
                     onSurfaceReady = { surf ->
                         virtualDisplaySession.bindMirrorSurface(surf)
+                        // GL engine coming up: push the current screen-size numbers.
+                        // Historically this was healed by ACCIDENT - DataStore
+                        // re-emits on ANY pref write, so the transform collector
+                        // re-fired whenever something unrelated persisted and size
+                        // 'came back'. Deterministic now. No-ops harmlessly if the
+                        // renderer isn't ready yet (collector still covers it).
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) { reapplyScreenTransform() }
                         // Attach the cursor + nav overlays only AFTER the
                         // mirror surface is live. Previously we added the
                         // cursor overlay to the VD immediately, before the
@@ -3269,6 +3416,35 @@ class PortalPadForegroundService : Service() {
      * (HDMI/DisplayPort/USB-C from AR glasses) and not an app-created
      * virtual display we should ignore.
      */
+    /**
+     * The display the restore cover may render on, or null.
+     *
+     * BUG THIS FIXES: both call sites did `dm.getDisplay(injector.displayId)`
+     * with no check that a session was live. `injector.displayId` falls back to
+     * 0 — the phone — so a restore triggered while no external display existed
+     * painted the "Restoring your windows…" cover over the phone screen.
+     * Reported 2026-07-21 when connecting Android Auto: its GhostActivityDisplay
+     * arriving fired the restore path, and the cover landed on the handset.
+     *
+     * The display FILTER was never at fault; Android Auto's displays report
+     * TYPE_VIRTUAL and DisplayUtil rejects them correctly. This is purely about
+     * where the cover is allowed to draw.
+     */
+    private fun restoreCoverDisplay(): android.view.Display? {
+        val id = (applicationContext as? PortalPadApp)?.injector?.displayId ?: return null
+        if (id == android.view.Display.DEFAULT_DISPLAY) {
+            Log.d(TAG, "restore cover SKIPPED: target display is 0 (no external session)")
+            return null
+        }
+        if (!virtualDisplaySession.isActive) {
+            Log.d(TAG, "restore cover SKIPPED: no active session (id=$id)")
+            return null
+        }
+        return runCatching {
+            getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(id)
+        }.getOrNull()
+    }
+
     private fun isAcceptableExternalDisplay(d: Display, ourVdId: Int): Boolean {
         // Our own live session VD is excluded here (the shared predicate can't
         // know its runtime id); everything else — DEFAULT, virtual/projection,

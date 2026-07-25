@@ -104,6 +104,12 @@ class PortalPadAccessibilityService : AccessibilityService() {
     // came from PortalPad's dock), so its auto-focus stays suppressed.
     @Volatile private var lastClickPkg: String? = null
     @Volatile private var lastClickAt = 0L
+
+    /** Elapsed-time of the last real CLICK event from any app (not PortalPad).
+     *  The on-display keyboard's empty-space-tap watchdog compares against this:
+     *  when a click EVENT arrived for a tap, the a11y dismiss branch is the
+     *  authority and the watchdog stands down. */
+    val lastClickEventElapsed: Long get() = lastClickAt
     // Click-triggered field probe: a non-editable click (e.g. a search icon) may open a
     // field that auto-focuses with NO accessibility event (YouTube's search box). We
     // post a short burst of checks that query the focused node directly.
@@ -120,6 +126,14 @@ class PortalPadAccessibilityService : AccessibilityService() {
     // push — they're our own writes echoing, not the user moving the caret.
     @Volatile private var lastFieldPushAt = 0L
     @Volatile private var lastCaretSyncDiag = 0L
+    // One physical tap commonly yields both FOCUS and CLICK accessibility events.
+    // Coalesce the native-IME route re-assertion across that pair.
+    @Volatile private var lastNativeImeNudgeAt = 0L
+    // One verifier owns the latest genuine native-mode field tap. A newer tap or
+    // mode change invalidates the older callback, so fallback can never open for
+    // a stale field interaction.
+    private val nativeImeVerifyToken = Any()
+    @Volatile private var nativeImeAttemptSerial = 0L
 
     private fun tn(t: Int) = when (t) {
         AccessibilityEvent.TYPE_VIEW_CLICKED -> "CLICK"
@@ -280,19 +294,28 @@ class PortalPadAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        // Respect the in-app master toggle: "Auto-open typing page on field tap".
-        // Even when this service is enabled in Android Settings, the toggle is the
-        // real on/off — turning it off stops auto-open without disabling the service.
-        if (!app.injector.autoOpenRelayEnabled) return
-        // Only act in phone-as-keyboard mode (glasses mode keeps the keyboard on
-        // the VD), and only when an external display is actually present.
-        if (app.injector.imeOnExternalEnabled) return
+        // All four dropdown choices share this external-field detector. Direct
+        // and External must also see the real tap: their native keyboard request
+        // needs a bounded re-assertion when Samsung cancels the first request.
+        // (verified end to end on SM-S921U 2026-07-19 — native commitText, zero
+        // injected keys, zero focused-display flips across 70 keypresses).
+        //
+        // DO NOT re-add a "verify it came up, else open the page" ladder here. It
+        // was built and reverted: isImeShown() answering false while the keyboard
+        // WAS up dragged the user back to the typing page and made direct mode
+        // look broken. A device where direct genuinely fails is handled by the
+        // user picking another option in Settings — an explicit choice beats a
+        // guess that can be wrong.
+        val autoOpenRelay = app.injector.autoOpenRelayEnabled
+        val imeOnExternal = app.injector.imeOnExternalEnabled
+        val opensRelay = autoOpenRelay && !imeOnExternal
+        // Both native modes and both Relay modes require a live external display.
         if (app.externalDisplayId.value == null) return
         // With a physical keyboard connected, keystrokes route straight to the
         // focused field on the glasses — so the phone relay page is redundant
         // (and can't track your typing, since none of it reaches the page). Skip
-        // the auto-popup. The manual keyboard button still opens it on demand.
-        if (hasHardwareKeyboard()) { Log.i(TAG, "DIAG skip: hardware keyboard present"); return }
+        // only the automatic Relay page; native keyboard routing stays available.
+        if (opensRelay && hasHardwareKeyboard()) { Log.i(TAG, "DIAG skip: hardware keyboard present"); return }
         // Don't re-trigger while the relay is already showing. Selection-change events
         // fire as we inject text into the glasses field during typing, and without
         // this each keystroke's SELCHG would try to relaunch the relay.
@@ -392,8 +415,107 @@ class PortalPadAccessibilityService : AccessibilityService() {
                 )
                 if (!sameAppClick) return
             }
-            if (now - lastLaunchAt < 2000) {
+            Log.i(
+                TAG,
+                "DIAG-KBSTATE evt=${tn(type)} external=$imeOnExternal autoRelay=$autoOpenRelay " +
+                    "route=${if (opensRelay) "RELAY" else "NATIVE"} " +
+                    "sinceRelayExit=${now - app.relayClosedAt}ms disp=$displayId",
+            )
+            // Keep duplicate events from relaunching Relay, but do not carry
+            // that cooldown past a real Relay exit: a new field tap immediately
+            // after X/Back is intentional and must open again.
+            if (opensRelay && now - lastLaunchAt < 2000 && app.relayClosedAt <= lastLaunchAt) {
                 Log.i(TAG, "DIAG reject: cooldown (${now - lastLaunchAt}ms)")
+                return
+            }
+            // On-display mode: PortalPad's own keyboard IS the response to a field
+            // tap. Checked before the relay/native split because it is neither —
+            // no typing page opens on the phone and no native IME request is made,
+            // so none of the verification or fallback machinery below applies.
+            if (app.injector.portalPadKbOnDisplayEnabled) {
+                if (editable) {
+                    val disp = displayId ?: app.virtualDisplayId ?: app.externalDisplayId.value
+                    if (disp != null) {
+                        Log.i(TAG, "DIAG-KBSTATE on-display keyboard for field tap disp=$disp")
+                        // show(), never toggle(): a second tap on another field
+                        // must leave the keyboard up, not dismiss it.
+                        com.portalpad.app.presentation.ExternalKeyboardProbe.show(this, disp)
+                    }
+                } else if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                    // Tap on something that is NOT a text field: put the keyboard
+                    // away, the way tapping off a field dismisses any keyboard.
+                    //
+                    // Gated on an actual CLICK, never on focus changes. Apps move
+                    // focus internally constantly, and dismissing on that would
+                    // yank the keyboard mid-sentence. A tap on the keyboard itself
+                    // never reaches here: it is a TYPE_ACCESSIBILITY_OVERLAY, so
+                    // the touch lands on it and no app-side event fires at all.
+                    if (com.portalpad.app.presentation.ExternalKeyboardProbe.isVisible()) {
+                        Log.i(TAG, "DIAG-KBSTATE non-field tap -> dismiss on-display keyboard")
+                        com.portalpad.app.presentation.ExternalKeyboardProbe.dismiss()
+                    }
+                }
+                return
+            }
+            // Floating mode: sibling of the on-display branch above, same position
+            // in the routing for the same reason - it is neither the relay nor a
+            // native IME request. CRITICALLY, the early return here is ALSO the fix
+            // for "Android keyboard pops up in place": without this branch, floating
+            // mode fell through to nudgeNativeImeForFieldTap below, which actively
+            // requests the native keyboard (SH's report, root-caused 2026-07-23).
+            if (app.injector.portalPadKbFloatingEnabled) {
+                if (editable) {
+                    // Scoped to the trackpad/air-mouse/remote interface (SH): if
+                    // the user is elsewhere on the phone, don't raise a keyboard
+                    // over it - and drop one that's somehow still up.
+                    if (com.portalpad.app.TrackpadActivity.inputInterfaceForeground) {
+                        // Same seed hygiene as the relay prefill (openRelayForField):
+                        // refresh for current state, then treat text == hintText as
+                        // EMPTY - empty search fields (Chrome omnibox "Search Google
+                        // or type URL") report their placeholder as node.text, and
+                        // seeding it makes typing continue after the hint (SH).
+                        // Password fields are never seeded either.
+                        runCatching { node.refresh() }
+                        val rawText = runCatching { node.text?.toString() }.getOrNull()
+                        val rawHint = runCatching { node.hintText?.toString() }.getOrNull()
+                        val isPlaceholder = rawText != null && rawText == rawHint
+                        val seed = if (node.isPassword || isPlaceholder) "" else rawText ?: ""
+                        val sel = if (seed.isEmpty()) -1
+                            else runCatching { node.textSelectionEnd }.getOrDefault(-1)
+                        Log.i(
+                            TAG,
+                            "DIAG-KBSTATE floating keyboard for field tap (seed=${seed.length} chars, " +
+                                "caret=$sel placeholder=$isPlaceholder)",
+                        )
+                        // show(), never toggle(): a second tap on another field
+                        // must leave the keyboard up (on-display parity).
+                        com.portalpad.app.presentation.FloatingKeyboardOverlay.show(this, seed, sel)
+                    } else {
+                        Log.i(TAG, "DIAG-KBSTATE floating field tap ignored (input interface not foreground)")
+                        if (com.portalpad.app.presentation.FloatingKeyboardOverlay.isVisible()) {
+                            com.portalpad.app.presentation.FloatingKeyboardOverlay.dismiss()
+                        }
+                    }
+                } else if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                    // Non-field tap on the display puts the keyboard away, exactly
+                    // like the on-display keyboard's rule above.
+                    if (com.portalpad.app.presentation.FloatingKeyboardOverlay.isVisible()) {
+                        Log.i(TAG, "DIAG-KBSTATE non-field tap -> dismiss floating keyboard")
+                        com.portalpad.app.presentation.FloatingKeyboardOverlay.dismiss()
+                    }
+                }
+                return
+            }
+            if (!opensRelay) {
+                if (editable) {
+                    nudgeNativeImeForFieldTap(
+                        displayId = displayId,
+                        imeOnExternal = imeOnExternal,
+                        app = app,
+                        expectedPackage = pkg,
+                        expectedViewId = vid,
+                    )
+                }
                 return
             }
             if (editable) {
@@ -432,6 +554,252 @@ class PortalPadAccessibilityService : AccessibilityService() {
         }
     }.getOrDefault(false)
 
+    /**
+     * Re-assert the selected native keyboard route after a genuine external
+     * field tap, then verify the result once after Samsung's normal animation
+     * window. A failed Direct/External attempt opens the reliable temporary
+     * Custom page without rewriting the saved keyboard preference.
+     *
+     * The external pointer event has already reached the field before this
+     * accessibility event arrives. Do not replay ACTION_FOCUS/ACTION_CLICK or
+     * clear focus here: those extra requests race the user-originated request.
+     * This is one passive visibility check, not a focus/reset retry loop.
+     */
+    private fun nudgeNativeImeForFieldTap(
+        displayId: Int?,
+        imeOnExternal: Boolean,
+        app: PortalPadApp,
+        expectedPackage: String?,
+        expectedViewId: String?,
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastNativeImeNudgeAt < 350L) {
+            Log.d(TAG, "DIAG-NATIVEKB tap reassert coalesced (disp=$displayId)")
+            return
+        }
+        lastNativeImeNudgeAt = now
+
+        // Keep the route synchronized with the selected mode. The injector
+        // dedupes an unchanged policy, and the tapped app alone owns the IME
+        // request that follows.
+        val connectionBefore = NativeInputConnectionMonitor.snapshot(this, expectedPackage)
+        Log.i(
+            TAG,
+            "DIAG-NATIVE-IC stage=TAP mode=${if (imeOnExternal) "EXTERNAL" else "DIRECT"} " +
+                "disp=$displayId ${connectionBefore.diag()}",
+        )
+        app.injector.repinImePolicy(aggressive = false)
+        scheduleNativeImeVerification(
+            displayId,
+            imeOnExternal,
+            app,
+            expectedPackage,
+            expectedViewId,
+        )
+        Log.i(
+            TAG,
+            "DIAG-NATIVEKB observed user tap mode=${if (imeOnExternal) "EXTERNAL" else "DIRECT"} " +
+                "disp=$displayId; no replay; verify=${NATIVE_IME_VERIFY_DELAY_MS}ms",
+        )
+    }
+
+    private fun scheduleNativeImeVerification(
+        displayId: Int?,
+        expectedExternal: Boolean,
+        app: PortalPadApp,
+        expectedPackage: String?,
+        expectedViewId: String?,
+    ) {
+        val attempt = ++nativeImeAttemptSerial
+        val tapAt = app.lastGlassesTapAt
+        mainHandler.removeCallbacksAndMessages(nativeImeVerifyToken)
+        mainHandler.postAtTime(
+            {
+                if (attempt != nativeImeAttemptSerial) return@postAtTime
+                val targetDisplay = displayId ?: app.virtualDisplayId
+                    ?: app.externalDisplayId.value
+                val stillNative = !app.injector.autoOpenRelayEnabled
+                val sameMode = app.injector.imeOnExternalEnabled == expectedExternal
+                val newerTap = app.lastGlassesTapAt > tapAt
+                if (
+                    app.relayOpen || app.externalDisplayId.value == null ||
+                    !stillNative || !sameMode || newerTap
+                ) {
+                    Log.i(
+                        TAG,
+                        "DIAG-NATIVEKB verify skipped attempt=$attempt " +
+                            "relay=${app.relayOpen} connected=${app.externalDisplayId.value != null} " +
+                            "native=$stillNative sameMode=$sameMode newerTap=$newerTap",
+                    )
+                    return@postAtTime
+                }
+
+                val externalVisible = targetDisplay?.let {
+                    inputMethodBounds(it).isNotEmpty()
+                } == true
+                val shown = if (expectedExternal) {
+                    externalVisible
+                } else {
+                    // isImeShown is global on this ROM. Excluding a visible IME on
+                    // the external display makes this a Direct-mode verification.
+                    !externalVisible && app.injector.isNativeImeShown()
+                }
+                val editorReady = hasFocusedNativeEditor(
+                    targetDisplay,
+                    expectedPackage,
+                    expectedViewId,
+                )
+                val connectionHealth = NativeInputConnectionMonitor.snapshot(
+                    this,
+                    expectedPackage,
+                )
+                val connectionReady =
+                    connectionHealth.verdict != NativeInputConnectionMonitor.Verdict.DEAD
+                Log.i(
+                    TAG,
+                    "DIAG-NATIVEKB verify attempt=$attempt " +
+                        "mode=${if (expectedExternal) "EXTERNAL" else "DIRECT"} " +
+                        "disp=$targetDisplay shown=$shown externalVisible=$externalVisible " +
+                        "editorReady=$editorReady connectionReady=$connectionReady " +
+                        "pkg=$expectedPackage vid=$expectedViewId",
+                )
+                Log.i(
+                    TAG,
+                    "DIAG-NATIVE-IC stage=VERIFY attempt=$attempt ${connectionHealth.diag()}",
+                )
+                // A READY connection IS a working session — nothing else has to
+                // agree. The monitor reads the real InputConnection; `shown` and
+                // `editorReady` are indirect guesses about it, and requiring all
+                // three let either guess veto the measurement.
+                //
+                // EVIDENCE (kb-guards.txt, 2026-07-20): four of nine fallbacks
+                // fired on a HEALTHY connection, every one of them because
+                // shown=false. At 22:16:39.298 HoneyBoard logged
+                //   onStartInputView : restarting=false, client=com.android.chrome
+                // — a live native session bound to Chrome — and 678ms later
+                // isNativeImeShown() said no keyboard, so we yanked the user into
+                // the typing page mid-session. isImeShown() being unreliable is a
+                // known property of this ROM; it must not outrank the connection.
+                if (connectionReady) {
+                    if (!shown || !editorReady) {
+                        Log.i(
+                            TAG,
+                            "DIAG-NATIVEKB verify PASSED on connection alone attempt=$attempt " +
+                                "shown=$shown editorReady=$editorReady",
+                        )
+                    }
+                    NativeInputConnectionMonitor.probeSurroundingTextAsync(
+                        this,
+                        attempt,
+                        expectedPackage,
+                    )
+                    return@postAtTime
+                }
+
+                // GUARD 1 — never fall back on a state WE caused.
+                //
+                // native-connection-monitor-test.txt, 21:50:42.686:
+                //   verdict=DEAD reason=connection-null pkg=com.portalpad.app
+                //   fieldId=0 inputType=0
+                // The input connection was owned by PortalPad's own typing page
+                // (opened by this very fallback 32s earlier). Opening the page
+                // again because the page holds the connection is circular: the
+                // page takes focus on display 0, so the user's next external tap
+                // cannot start input either, which reads as another failure.
+                val selfPkg = applicationContext.packageName
+                if (connectionHealth.packageName == selfPkg) {
+                    Log.w(
+                        TAG,
+                        "DIAG-NATIVEKB fallback SKIPPED attempt=$attempt " +
+                            "reason=connection-owned-by-us (${connectionHealth.reason})",
+                    )
+                    return@postAtTime
+                }
+
+                // GUARD 2 — do not fall back in the wake of the typing page.
+                //
+                // Same capture, 21:51:03 → 21:51:08: the page had just taken
+                // focus on display 0 ("Focus entered window (0): ...
+                // KeyboardRelayActivity", HoneyBoard onStartInput caller
+                // pid=12057 = us). Every external tap during that window logged
+                // input-not-started simply because our own window held focus,
+                // and each one drove another fallback. Four fallbacks fired in
+                // 65 seconds this way.
+                val sinceRelay = android.os.SystemClock.elapsedRealtime() - app.relayClosedAt
+                if (app.relayOpen || sinceRelay < RELAY_SETTLE_MS) {
+                    Log.w(
+                        TAG,
+                        "DIAG-NATIVEKB fallback SKIPPED attempt=$attempt " +
+                            "reason=relay-settling open=${app.relayOpen} sinceCloseMs=$sinceRelay",
+                    )
+                    return@postAtTime
+                }
+
+                // Temporary Custom is a safety net only. Its page choices do not
+                // rewrite Direct/External; the next genuine field tap tries the
+                // saved native mode again.
+                val prefilled = openRelayForFocusedExternalField(
+                    displayId = targetDisplay,
+                    temporaryRelay = true,
+                    startOnAndroid = false,
+                    restoreExternalRouteOnClose = expectedExternal,
+                )
+                Log.w(
+                    TAG,
+                    "DIAG-NATIVEKB fallback=CUSTOM attempt=$attempt " +
+                        "mode=${if (expectedExternal) "EXTERNAL" else "DIRECT"} " +
+                        "disp=$targetDisplay prefilled=$prefilled " +
+                        "connection=${connectionHealth.verdict}:${connectionHealth.reason}",
+                )
+            },
+            nativeImeVerifyToken,
+            android.os.SystemClock.uptimeMillis() + NATIVE_IME_VERIFY_DELAY_MS,
+        )
+    }
+
+    /**
+     * The keyboard surface alone is not a healthy native session. The supplied
+     * captures repeatedly show HoneyBoard still visible while its old remote
+     * input connection is inactive or has a mismatched session. We cannot inspect
+     * another app's InputConnection directly, but we can reject the observable
+     * broken state where the tapped external editor no longer owns input focus.
+     *
+     * Scan application windows instead of only the focused window: in External
+     * mode the IME window may own window focus while the editor correctly retains
+     * input focus underneath it.
+     */
+    private fun hasFocusedNativeEditor(
+        displayId: Int?,
+        expectedPackage: String?,
+        expectedViewId: String?,
+    ): Boolean {
+        val byDisplay = runCatching { windowsOnAllDisplays }.getOrNull() ?: return false
+        for (i in 0 until byDisplay.size()) {
+            val disp = byDisplay.keyAt(i)
+            if (disp == 0 || (displayId != null && disp != displayId)) continue
+            val windows = byDisplay.valueAt(i) ?: continue
+            for (window in windows.sortedByDescending { it.layer }) {
+                if (window.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = runCatching { window.root }.getOrNull() ?: continue
+                val focused = runCatching {
+                    root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+                }.getOrNull() ?: continue
+                try {
+                    val pkg = focused.packageName?.toString()
+                    val vid = runCatching { focused.viewIdResourceName }.getOrNull()
+                    val packageMatches = expectedPackage == null || pkg == expectedPackage
+                    val viewMatches = expectedViewId == null || vid == null || vid == expectedViewId
+                    if (focused.isEditable == true && focused.isFocused && packageMatches && viewMatches) {
+                        return true
+                    }
+                } finally {
+                    runCatching { focused.recycle() }
+                }
+            }
+        }
+        return false
+    }
+
     /** Opens the relay for [node] (a focused editable field on the glasses). Shared by
      *  the event path and the click-triggered probe. Sets the launch timestamp and
      *  retains the node so the relay can delete via ACTION_SET_TEXT. */
@@ -445,6 +813,9 @@ class PortalPadAccessibilityService : AccessibilityService() {
         // the OLD query. Reading it here would re-prefill the stale text (and
         // re-inject it on the first keystroke). forceBlank skips the read.
         forceBlank: Boolean = false,
+        temporaryRelay: Boolean = false,
+        startOnAndroid: Boolean = false,
+        restoreExternalRouteOnClose: Boolean = false,
     ) {
         lastLaunchAt = SystemClock.elapsedRealtime()
         Log.i(TAG, "DIAG opening relay (evt=$evt pkg=${node.packageName} disp=$displayId)")
@@ -487,6 +858,14 @@ class PortalPadAccessibilityService : AccessibilityService() {
                 android.content.Intent(applicationContext, KeyboardRelayActivity::class.java)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                     .apply {
+                        if (temporaryRelay) {
+                            putExtra(KeyboardRelayActivity.EXTRA_TEMPORARY_RELAY, true)
+                            putExtra(KeyboardRelayActivity.EXTRA_START_ON_ANDROID, startOnAndroid)
+                            putExtra(
+                                KeyboardRelayActivity.EXTRA_RESTORE_EXTERNAL_ROUTE,
+                                restoreExternalRouteOnClose,
+                            )
+                        }
                         if (prefill != null) {
                             putExtra(KeyboardRelayActivity.EXTRA_PREFILL, prefill)
                             putExtra(KeyboardRelayActivity.EXTRA_CARET_START, selS)
@@ -496,6 +875,113 @@ class PortalPadAccessibilityService : AccessibilityService() {
                 opts,
             )
         }
+    }
+
+    /** Restore the external field [delayMs] from now, from the SERVICE's handler.
+     *  The typing page uses this as it closes: its own coroutine scope dies with
+     *  the activity, so a delayed refocus posted there would simply never run.
+     *  This return path deliberately preserves an already-focused field instead
+     *  of resetting it: some editors discard an in-progress value when their
+     *  accessibility focus is explicitly cleared. */
+    fun raiseNativeImeAfter(delayMs: Long, displayId: Int?) {
+        mainHandler.postDelayed({
+            val ok = runCatching { restoreExternalFieldWithoutReset(displayId) }.getOrDefault(false)
+            Log.i(TAG, "DIAG-NATIVEKB delayed preserve-focus disp=$displayId ok=$ok")
+        }, delayMs)
+    }
+
+    /**
+     * Give the external editor focus without an ACTION_CLEAR_FOCUS cycle.
+     *
+     * This is intentionally used only when leaving Keyboard Relay. On Relay
+     * exit, preserving the field's text and selection is more important than
+     * trying to force the IME open.
+     */
+    private fun restoreExternalFieldWithoutReset(displayId: Int?): Boolean {
+        val node = runCatching { firstEditableOnDisplay(displayId) }.getOrNull()
+        if (node == null) {
+            Log.i(TAG, "DIAG-NATIVEKB preserve-focus: no editable found on disp=$displayId")
+            return false
+        }
+        return try {
+            if (node.isFocused) {
+                Log.i(TAG, "DIAG-NATIVEKB preserve-focus: already focused disp=$displayId")
+                true
+            } else {
+                val focused = runCatching {
+                    node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
+                }.getOrDefault(false)
+                val clicked = runCatching {
+                    node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                }.getOrDefault(false)
+                Log.i(
+                    TAG,
+                    "DIAG-NATIVEKB preserve-focus: focus=$focused click=$clicked disp=$displayId",
+                )
+                focused || clicked
+            }
+        } finally {
+            runCatching { node.recycle() }
+        }
+    }
+
+    /** Native-keyboard path (keyboard button, phone-keyboard mode). Give input
+     *  focus to the editable field in the foreground window on [displayId] so the
+     *  APP ITSELF asks for the IME — which is the only mechanism that works on
+     *  this ROM.
+     *
+     *  EVIDENCE (2026-07-19 captures): IInputMethodManager here has no
+     *  showSoftInput, so forceShowImeOnPhone() could never raise anything. But a
+     *  plain tap on an external-display Chrome field DID raise HoneyBoard bound
+     *  straight to that field (IMMS: client mSelfReportedDisplayId=<vd>,
+     *  displayToShowIme=0, then native commitText) — no injection, no relay, no
+     *  focus war. ACTION_FOCUS + ACTION_CLICK reproduces that tap by node, so it
+     *  works regardless of where the field sits on screen.
+     *
+     *  Returns true only if a field was found and actioned; the caller still
+     *  VERIFIES with isNativeImeShown() before deciding not to open the relay. */
+    fun raiseNativeImeOnExternalField(displayId: Int?): Boolean {
+        val node = runCatching { firstEditableOnDisplay(displayId) }.getOrNull()
+        if (node == null) {
+            Log.i(TAG, "DIAG-NATIVEKB no editable found on disp=$displayId")
+            return false
+        }
+        Log.i(TAG, "DIAG-NATIVEKB focusing editable disp=$displayId cls=${node.className}")
+        // CLEAR focus first, then take it again on the next pass.
+        //
+        // Focusing a field that the app still believes is focused makes its
+        // InsetsController treat the IME request as redundant and drop it. Seen
+        // in kb2.txt (2026-07-19) after closing the typing page in
+        // external-display mode: the refocus reported ok=true, the field WAS
+        // focused, the policy WAS correctly back at LOCAL — and then five
+        // consecutive Chrome show requests, four of them fromUser=true (i.e. the
+        // user tapping the field), all died at the same place:
+        //   chrome: onRequestShow ... onCancelled at
+        //   PHASE_CLIENT_REPORT_REQUESTED_VISIBLE_TYPES
+        // It only recovered when focus moved to a different window entirely,
+        // which forced a fresh insets negotiation. A clear/re-focus cycle is that
+        // negotiation, without needing an unrelated window to steal focus.
+        runCatching {
+            node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
+        }
+        runCatching { node.recycle() }
+        // Re-find rather than reuse: the node is stale once focus has changed.
+        mainHandler.postDelayed({
+            val fresh = runCatching { firstEditableOnDisplay(displayId) }.getOrNull()
+            if (fresh == null) {
+                Log.i(TAG, "DIAG-NATIVEKB refocus: field vanished after clear (disp=$displayId)")
+                return@postDelayed
+            }
+            runCatching {
+                fresh.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            runCatching {
+                fresh.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            runCatching { fresh.recycle() }
+            Log.i(TAG, "DIAG-NATIVEKB refocus: cleared then re-focused (disp=$displayId)")
+        }, REFOCUS_CLEAR_GAP_MS)
+        return true
     }
 
     /** Reader "Find" helper (called from the Reader panel's Find button). The
@@ -536,7 +1022,19 @@ class PortalPadAccessibilityService : AccessibilityService() {
                             android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, clear,
                         )
                     }
-                    openRelayForField(node, displayId, "READER-FIND", forceBlank = true)
+                    // In direct mode the phone keyboard rises for the field we
+                    // just focused, so opening the page on top of it would take
+                    // the keyboard away again. Everywhere else the page IS the
+                    // keyboard, so open it as before.
+                    val app = applicationContext as? PortalPadApp
+                    val directMode = app != null &&
+                        !app.injector.autoOpenRelayEnabled && !app.injector.imeOnExternalEnabled
+                    if (directMode) {
+                        Log.i(TAG, "DIAG reader-find: direct mode → field focused, no page")
+                        runCatching { node.recycle() }
+                    } else {
+                        openRelayForField(node, displayId, "READER-FIND", forceBlank = true)
+                    }
                 } else if (last) {
                     Log.i(TAG, "DIAG reader-find: no editable after polls → plain relay")
                     openPlainRelay()
@@ -774,6 +1272,13 @@ class PortalPadAccessibilityService : AccessibilityService() {
      *  attempt, so an attempt that LANDED but reported failure made the next
      *  attempt flip the bar straight back (field bug: the toggle showed the
      *  other bar for a beat, then reverted to whatever was set before). */
+    /** Public read of the caption state for UI labels (true = collapsed to the
+     *  slim handle, false = full caption showing, null = nodes unreadable right
+     *  now - they go dark for seconds around launches and decor rebuilds, see
+     *  the escalation notes in [toggleCaptionHandle]). Drives the top bar's
+     *  directional Collapse/Expand tooltip. */
+    fun captionCollapsedState(): Boolean? = runCatching { captionCollapsedNow() }.getOrNull()
+
     fun toggleCaptionHandle(preferDisplayId: Int?): Boolean {
         if (!captionToggleInFlight.compareAndSet(false, true)) {
             // Duplicate concurrent invocation: report success so the caller
@@ -988,6 +1493,69 @@ class PortalPadAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * Opens Keyboard Relay from the trackpad's keyboard button. Unlike the
+     * automatic event path, that button is pressed on the phone, so it used to
+     * launch the page directly and lose the external editor's text and caret.
+     *
+     * Prefer the input-focused editable in the current external application.
+     * If an app exposes only a focused wrapper, use the editable descendant in
+     * that same window. We deliberately do not fall back to an arbitrary field
+     * in another window: a blank relay is safer than pre-filling or editing the
+     * wrong app in multi-window mode.
+     */
+    fun openRelayForFocusedExternalField(
+        displayId: Int?,
+        temporaryRelay: Boolean = false,
+        startOnAndroid: Boolean = false,
+        restoreExternalRouteOnClose: Boolean = false,
+    ): Boolean {
+        val node = focusedEditableOnDisplay(displayId)
+        if (node == null) {
+            Log.i(TAG, "DIAG manual relay: no focused external editor → plain page (disp=$displayId)")
+            openPlainRelay(temporaryRelay, startOnAndroid, restoreExternalRouteOnClose)
+            return false
+        }
+        Log.i(
+            TAG,
+            "DIAG manual relay: focused external editor → prefilled page " +
+                "(pkg=${node.packageName} disp=$displayId)",
+        )
+        openRelayForField(
+            node = node,
+            displayId = displayId,
+            evt = "MANUAL-BUTTON",
+            temporaryRelay = temporaryRelay,
+            startOnAndroid = startOnAndroid,
+            restoreExternalRouteOnClose = restoreExternalRouteOnClose,
+        )
+        return true
+    }
+
+    /** Finds an editable node in the focused external application window only. */
+    private fun focusedEditableOnDisplay(
+        displayId: Int?,
+    ): android.view.accessibility.AccessibilityNodeInfo? {
+        val byDisplay = runCatching { windowsOnAllDisplays }.getOrNull() ?: return null
+        for (i in 0 until byDisplay.size()) {
+            val disp = byDisplay.keyAt(i)
+            if (disp == 0 || (displayId != null && disp != displayId)) continue
+            val focusedWindow = byDisplay.valueAt(i)
+                ?.filter { it.isFocused }
+                ?.maxByOrNull { it.layer }
+                ?: continue
+            val root = runCatching { focusedWindow.root }.getOrNull() ?: continue
+            val focused = runCatching {
+                root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+            }.getOrNull()
+            if (focused?.isEditable == true) return focused
+            focused?.let { runCatching { it.recycle() } }
+            val pkg = root.packageName?.toString() ?: continue
+            firstEditableInTree(root, pkg, 0)?.let { return it }
+        }
+        return null
+    }
+
     /** Center (in display coords) of the foreground application window on
      *  [displayId], or null if none is resolvable. Prefers the FOCUSED app
      *  window, else the highest-layer one; filters to TYPE_APPLICATION so our own
@@ -1010,14 +1578,50 @@ class PortalPadAccessibilityService : AccessibilityService() {
         return r.exactCenterX() to r.exactCenterY()
     }
 
+    /** Visible system-keyboard regions on [displayId], in display coordinates.
+     *
+     * The cursor overlay is intentionally above normal application windows, so
+     * freeform-edge hit testing can otherwise see through a system keyboard and
+     * publish a resize cursor for the covered app. This reads the same in-memory
+     * all-display accessibility snapshot as the caption scanner; there is no
+     * dumpsys or shell call on the pointer path. */
+    fun inputMethodBounds(displayId: Int): List<android.graphics.Rect> {
+        if (displayId == 0) return emptyList()
+        val wins = runCatching { windowsOnAllDisplays.get(displayId) }.getOrNull()
+            ?: return emptyList()
+        return wins.mapNotNull { win ->
+            if (win.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                return@mapNotNull null
+            }
+            val bounds = android.graphics.Rect()
+            runCatching { win.getBoundsInScreen(bounds) }.getOrNull()
+                ?: return@mapNotNull null
+            bounds.takeIf { it.width() > 0 && it.height() > 0 }
+        }
+    }
+
     /** Open the phone-side relay with no target node (fallback when no field was
      *  found — the user can focus it manually and still type). */
-    private fun openPlainRelay() {
+    private fun openPlainRelay(
+        temporaryRelay: Boolean = false,
+        startOnAndroid: Boolean = false,
+        restoreExternalRouteOnClose: Boolean = false,
+    ) {
         runCatching {
             val opts = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0).toBundle()
             startActivity(
                 android.content.Intent(applicationContext, KeyboardRelayActivity::class.java)
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .apply {
+                        if (temporaryRelay) {
+                            putExtra(KeyboardRelayActivity.EXTRA_TEMPORARY_RELAY, true)
+                            putExtra(KeyboardRelayActivity.EXTRA_START_ON_ANDROID, startOnAndroid)
+                            putExtra(
+                                KeyboardRelayActivity.EXTRA_RESTORE_EXTERNAL_ROUTE,
+                                restoreExternalRouteOnClose,
+                            )
+                        }
+                    },
                 opts,
             )
         }
@@ -1163,6 +1767,52 @@ class PortalPadAccessibilityService : AccessibilityService() {
         return tracked
     }
 
+    /**
+     * Read the focused field's CURRENT text straight from the node.
+     *
+     * The external keyboard keeps its own copy of the string, because
+     * ACTION_SET_TEXT replaces the whole value rather than inserting. Anything
+     * that changes the field behind our back — a paste, a cut, the user tapping
+     * a suggestion — makes that copy stale, and the next keypress would then
+     * rewrite the field from the stale copy and silently destroy what landed.
+     * Callers must resync through this after any such action.
+     */
+    fun readFieldText(): String? {
+        val n = liveTargetField() ?: return null
+        return try {
+            if (!n.refresh()) null else n.text?.toString() ?: ""
+        } catch (t: Throwable) {
+            Log.w(TAG, "readFieldText failed", t); null
+        }
+    }
+
+    /**
+     * Cut / copy / paste / select-all on the focused field, performed by the
+     * SYSTEM via accessibility actions. Deliberately not ClipboardManager: since
+     * Android 10 an app can only read the clipboard while it holds input focus or
+     * is the default IME, and the external keyboard overlay is non-focusable on
+     * purpose — that is exactly why it can drive another app's field at all.
+     * These actions need no permission and never touch clipboard contents.
+     *
+     * Cut and copy silently no-op with an empty selection, so callers should pair
+     * them with selectAll for the common case.
+     */
+    fun fieldEditAction(action: Int): Boolean {
+        val n = liveTargetField() ?: return false
+        lastFieldPushAt = android.os.SystemClock.uptimeMillis()
+        return try {
+            if (!n.refresh()) false else n.performAction(action)
+        } catch (t: Throwable) {
+            Log.w(TAG, "fieldEditAction($action) failed", t); false
+        }
+    }
+
+    fun selectAllField(): Boolean {
+        val n = liveTargetField() ?: return false
+        val len = runCatching { n.text?.length ?: 0 }.getOrDefault(0)
+        return setFieldSelection(0, len)
+    }
+
     fun setFieldText(text: String): Boolean {
         val n = liveTargetField() ?: return false
         // Our own writes fire SELCHG (caret jumps to end mid-SET_TEXT before we
@@ -1228,17 +1878,78 @@ class PortalPadAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "PortalPad accessibility service connected")
+        val connection = NativeInputConnectionMonitor.snapshot(this, expectedPackage = null)
+        Log.i(TAG, "DIAG-NATIVE-IC stage=SERVICE_CONNECTED ${connection.diag()}")
         // If a fresh-install plug left the mirror on the hidden 2038 fallback
         // (2032 token wasn't ready), the 2032 token is valid now → let the service
         // re-attach as a visible 2032.
         runCatching { PortalPadForegroundService.instance?.onAccessibilityConnected() }
+        refreshSoftKeyboardSuppression()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        // Restore the system keyboard unconditionally: the HIDDEN show mode is a
+        // system-wide setting, and a dead service must never leave the user's
+        // real keyboard suppressed. (The framework also resets it when the
+        // service is disabled - this is the explicit belt to that suspender.)
+        runCatching { softKeyboardController.showMode = SHOW_MODE_AUTO }
         if (instance === this) instance = null
         targetNode?.let { runCatching { it.recycle() } }
         targetNode = null
         return super.onUnbind(intent)
+    }
+
+    /**
+     * Keep the SYSTEM keyboard off the phone screen while a PortalPad keyboard
+     * is the one answering field taps. Root cause (SH's 22:10 capture): tapping
+     * a field on the external display makes the app itself request the system
+     * IME; the external display doesn't host one, so Android drops it on the
+     * phone - on top of the floating keyboard. Our routing never requests it,
+     * but no routing can veto the app's own request. This official a11y switch
+     * can: HIDDEN suppresses the soft keyboard system-wide.
+     *
+     * Because it is system-wide, the gate is deliberately narrow - ALL of:
+     *  - the selected mode is one where no keyboard belongs on the phone while
+     *    the user stands on the trackpad: floating, on-display, or EITHER
+     *    with-text-box mode (autoOpenRelay covers exactly those two). The
+     *    with-text-box modes were added after relay exit left the display
+     *    app's own IME request popping the system keyboard over the trackpad
+     *    (SH). Android with-text-box still types with the system keyboard ON
+     *    ITS PAGE: opening the relay backgrounds the trackpad, which lifts
+     *    suppression via the foreground clause below. Android (on phone) and
+     *    (on display) stay AUTO - the phone keyboard is the mode / the needed
+     *    fallback there.
+     *  - an external display is connected,
+     *  - the trackpad/air-mouse/remote interface is foreground (leaving it -
+     *    home, another app, a relay page - restores AUTO so typing works
+     *    normally everywhere else).
+     * Re-evaluated from every input's change site; cheap and idempotent.
+     */
+    fun refreshSoftKeyboardSuppression() {
+        val app = applicationContext as? com.portalpad.app.PortalPadApp ?: return
+        val suppress = (
+            app.injector.portalPadKbFloatingEnabled ||
+                app.injector.portalPadKbOnDisplayEnabled ||
+                app.injector.autoOpenRelayEnabled
+            ) &&
+            app.externalDisplayId.value != null &&
+            com.portalpad.app.TrackpadActivity.inputInterfaceForeground
+        val mode = if (suppress) SHOW_MODE_HIDDEN else SHOW_MODE_AUTO
+        runCatching {
+            if (softKeyboardController.showMode != mode) {
+                softKeyboardController.showMode = mode
+                Log.i(
+                    TAG,
+                    "DIAG-KBSTATE system keyboard showMode=" +
+                        (if (suppress) "HIDDEN" else "AUTO") +
+                        " (ppFloating=${app.injector.portalPadKbFloatingEnabled}" +
+                        " ppOnDisplay=${app.injector.portalPadKbOnDisplayEnabled}" +
+                        " autoRelay=${app.injector.autoOpenRelayEnabled}" +
+                        " display=${app.externalDisplayId.value}" +
+                        " interfaceFg=${com.portalpad.app.TrackpadActivity.inputInterfaceForeground})",
+                )
+            }
+        }
     }
 
     /**
@@ -1889,6 +2600,23 @@ class PortalPadAccessibilityService : AccessibilityService() {
         private const val PERM_WATCH_INTERVAL_MS = 500L
         // Mirror the poller's tap window: a field tap counts as "recent" for 2s.
         private const val TAP_WINDOW_MS = 2000L
+
+        /** How long after the typing page closes the native verifier stays quiet.
+         *  Measured: the page's own window focus and input session are still
+         *  unwinding for well over a second after it goes, and taps landing in
+         *  that window report input-not-started for reasons that have nothing to
+         *  do with the ROM. */
+        private const val RELAY_SETTLE_MS = 2500L
+        // Successful native shows in the field captures settled within ~700ms.
+        // 850ms clears that with margin while keeping the fallback quick; a
+        // stale version of this comment said 1.2s (an earlier value).
+        private const val NATIVE_IME_VERIFY_DELAY_MS = 850L
+
+        /** Gap between clearing a field's focus and taking it again, so the app's
+         *  insets controller actually renegotiates instead of short-circuiting
+         *  the IME request as redundant. */
+        private const val REFOCUS_CLEAR_GAP_MS = 90L
+
         // Browsers keep an always-present, self-focusing URL bar (Chrome's omnibox is
         // an EditText that's in the a11y tree even when unfocused, and Chrome focuses
         // it on new-tab). That trips both the editable-focus path and the probe's

@@ -77,6 +77,20 @@ interface IShellService {
     // STATE_ALWAYS_HIDDEN), so we ask the system to show it explicitly.
     boolean showImeOnFocusedEditor();
 
+    // Hide the currently shown soft keyboard from the system-server side.
+    // Unlike a normal app hide request, this does not require PortalPad to own
+    // the active editor/window token. Android protects it with
+    // TEST_INPUT_METHOD, which the Shizuku/root shell identity holds.
+    boolean hideImeFromServer();
+
+    // True when a soft keyboard is currently on screen. Backs the native-keyboard
+    // path: after focusing an external-display field we wait a beat and ask this,
+    // and only fall back to the relay page when it answers false. IInputMethodManager
+    // exposes isInputMethodShown() on One UI / Android 16 (confirmed from the method
+    // dump logged by showImeOnFocusedEditor on SM-S921U, 2026-07-19). Best-effort:
+    // false whenever the method is missing or the call throws.
+    boolean isImeShown();
+
     // ─── Display promotion (experimental app-owned VD path) ──────────────
     // Lets a non-trusted, app-process-owned display host other apps' activities
     // + system decorations (home/IME/wallpaper). Runs IWindowManager
@@ -134,6 +148,7 @@ interface IShellService {
      */
     String startLayerStackMirror(int glassesDisplayId, int vdDisplayId);
     String stopLayerStackMirror(int glassesDisplayId);
+    String setMirrorProjection(int glassesDisplayId, int srcW, int srcH, int dstLeft, int dstTop, int dstRight, int dstBottom);
 
     /**
      * Best-effort delivered-fps for a display from SurfaceFlinger frame stats,
@@ -239,9 +254,28 @@ interface IShellService {
      * "OK device=/dev/input/event12 grab=FAILED(errno=1)" or "ERR no-mouse-found".
      * The grab result is the key Phase-1 signal: it tells us whether the shell
      * domain can exclusively grab input on this device (vs. needing root).
+     *
+     * [preferName] selects WHICH pointer to capture when more than one is
+     * present. Matched against the device's reported name; empty means take the
+     * first found, which is the historical behaviour. Matched by NAME and not by
+     * eventN because the number is not stable across reboots or re-pairings.
      */
-    String startMouseCapture(boolean grab, String nativeLibDir, in ParcelFileDescriptor writeEnd);
+    String startMouseCapture(boolean grab, String nativeLibDir, String preferName, in ParcelFileDescriptor writeEnd);
 
     /** Stop the native read loop, ungrab, and close the captured device. */
     void stopMouseCapture();
+
+    /**
+     * Every pointer device currently present, for the device picker.
+     *
+     * One per line as "eventN<TAB>name", then a final "OTHER<TAB>n" line giving
+     * the count of input devices that were seen but are NOT pointers.
+     *
+     * Applies the SAME REL_X+REL_Y filter as capture, deliberately. /dev/input
+     * also carries the touchscreen and the power and volume keys, and offering
+     * those for capture would let a tap EVIOCGRAB the touchscreen and lock the
+     * user out of their own device. The filter is not incidental; it is what
+     * makes this safe, so the picker must inherit it rather than widen it.
+     */
+    String listPointerDevices();
 }

@@ -443,7 +443,11 @@ private fun UpdateScreen(onBack: () -> Unit) {
         val hasPrerelease = releases.any { it.prerelease }
         var pickerOpen by remember { mutableStateOf(false) }
         var relFilter by remember { mutableStateOf("all") }
-        Box(Modifier.fillMaxWidth()) {
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = pickerOpen,
+            onDismiss = { pickerOpen = false },
+            modifier = Modifier.fillMaxWidth(),
+            anchor = { opensUp ->
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -470,17 +474,14 @@ private fun UpdateScreen(onBack: () -> Unit) {
                     }
                 }
                 Icon(
-                    if (pickerOpen) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    if (opensUp) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                     contentDescription = null,
                     tint = AbPrimary,
                     modifier = Modifier.size(18.dp),
                 )
             }
-            DropdownMenu(
-                expanded = pickerOpen,
-                onDismissRequest = { pickerOpen = false },
-                modifier = Modifier.background(AbSurfaceElevated),
-            ) {
+            },
+        ) {
                 // Filter chips only exist once the repo actually has a pre-release.
                 if (hasPrerelease) {
                     Row(
@@ -528,7 +529,6 @@ private fun UpdateScreen(onBack: () -> Unit) {
                         },
                     )
                 }
-            }
         }
         if (selected != null) {
             Spacer(Modifier.height(4.dp))

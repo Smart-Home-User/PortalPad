@@ -42,10 +42,21 @@ import kotlinx.coroutines.launch
 class ShizukuWarningOverlay(
     serviceContext: Context,
     private val display: Display,
+    // Where the SOFT notices (corner chip + one-shot toast) render. Under
+    // SYSTEM MIRROR the physical display's own windows are INVISIBLE - its
+    // output shows the mirrored session's layers - so a chip attached to it
+    // performs to an empty room (SH's capture: "chip shown on display 14",
+    // user saw nothing). The soft path exists precisely because the session
+    // SURVIVES Shizuku dying (app-owned), so the session display is both
+    // visible and alive. The full-cover banner stays on the PHYSICAL display:
+    // it is for the non-app-owned case where the session collapses and the
+    // physical display becomes its own visible self again.
+    private val softDisplay: Display = display,
 ) {
     private val overlayHost = OverlayHost.forDisplay(display, serviceContext)
     private val displayContext = overlayHost.context
     private val windowManager = overlayHost.windowManager
+    private val softHost = OverlayHost.forDisplay(softDisplay, serviceContext)
     private var view: View? = null
     private var chipView: View? = null
     private var scope: CoroutineScope? = null
@@ -84,7 +95,7 @@ class ShizukuWarningOverlay(
                         softShown = true
                         GlassesToast.show(
                             PortalPadApp.instance,
-                            display,
+                            softDisplay,
                             if (a11yReady)
                                 "Shizuku is off. Input now runs through the Accessibility " +
                                     "service — taps and gestures still work, but hovering " +
@@ -224,15 +235,16 @@ class ShizukuWarningOverlay(
      */
     private fun attachChip(chipText: String) {
         if (chipView != null) return
-        val density = displayContext.resources.displayMetrics.density
+        val chipContext = softHost.context
+        val density = chipContext.resources.displayMetrics.density
         @Suppress("DEPRECATION")
-        val metrics = android.util.DisplayMetrics().also { display.getRealMetrics(it) }
+        val metrics = android.util.DisplayMetrics().also { softDisplay.getRealMetrics(it) }
         val w = metrics.widthPixels.coerceAtLeast(640)
         val textPx = w * 0.020f
         val padHpx = (w * 0.018f).toInt()
         val padVpx = (w * 0.010f).toInt()
 
-        val chip = TextView(displayContext).apply {
+        val chip = TextView(chipContext).apply {
             text = chipText
             setTextColor("#FFB547".toColorInt())
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textPx)
@@ -250,7 +262,7 @@ class ShizukuWarningOverlay(
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayHost.windowType,
+            softHost.windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -262,16 +274,16 @@ class ShizukuWarningOverlay(
         }
 
         try {
-            windowManager.addView(chip, params)
+            softHost.windowManager.addView(chip, params)
             chipView = chip
-            Log.d(TAG, "Shizuku-off chip shown on display ${display.displayId}")
+            Log.d(TAG, "Shizuku-off chip shown on display ${softDisplay.displayId}")
         } catch (t: Throwable) {
             Log.e(TAG, "Could not attach Shizuku-off chip", t)
         }
     }
 
     private fun removeChip() {
-        chipView?.let { runCatching { windowManager.removeView(it) } }
+        chipView?.let { runCatching { softHost.windowManager.removeView(it) } }
         chipView = null
     }
 

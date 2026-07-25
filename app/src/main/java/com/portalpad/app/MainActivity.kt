@@ -16,14 +16,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowDropUp
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.lifecycleScope
@@ -148,9 +151,11 @@ class MainActivity : PinnedDensityActivity() {
             PortalPadTheme {
                 val openPrivilege = intent?.getBooleanExtra(EXTRA_OPEN_PRIVILEGE, false) ?: false
                 val openSetup = intent?.getBooleanExtra(EXTRA_OPEN_SETUP, false) ?: false
+                val openControls = intent?.getBooleanExtra(EXTRA_OPEN_CONTROLS, false) ?: false
                 SettingsScreen(
                     openToPrivilege = openPrivilege,
                     openToSetup = openSetup,
+                    openToControls = openControls,
                     onLaunchTrackpad = ::launchTrackpad,
                     onEnableClick = ::enable,
                     onPickHome = { startPicker("home") },
@@ -426,6 +431,11 @@ class MainActivity : PinnedDensityActivity() {
     companion object { private const val TAG = "MainActivity"
         const val EXTRA_OPEN_PRIVILEGE = "open_privilege"
         const val EXTRA_OPEN_SETUP = "open_setup"
+
+        /** Open straight to the Controls tab. Used by the keyboard button's
+         *  long-press "Open Controls page" row, which otherwise lands on Start
+         *  and leaves the user to find the keyboard section themselves. */
+        const val EXTRA_OPEN_CONTROLS = "open_controls"
     }
 }
 
@@ -474,6 +484,11 @@ private fun ReadinessDialog(
     }
 
     androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = onDismiss,
         confirmButton = {
             androidx.compose.material3.TextButton(onClick = onContinueAnyway) {
@@ -617,47 +632,58 @@ private fun PrivilegeSetupItem() {
             AccessMode.SHIZUKU -> "Shizuku"
             AccessMode.ROOT -> "Root"
         }
-        androidx.compose.foundation.layout.Box(
-            androidx.compose.ui.Modifier
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = expanded,
+            onDismiss = { expanded = false },
+            modifier = androidx.compose.ui.Modifier
                 .fillMaxWidth()
                 .padding(top = 2.dp),
+            anchor = { opensUp ->
+                androidx.compose.foundation.layout.Row(
+                    androidx.compose.ui.Modifier
+                        .fillMaxWidth()
+                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                        .background(com.portalpad.app.ui.theme.AbSurfaceElevated)
+                        .border(
+                            1.dp,
+                            com.portalpad.app.ui.theme.AbPrimaryDim,
+                            androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                        )
+                        .clickable { expanded = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    androidx.compose.material3.Text(
+                        dropdownLabel,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyLarge,
+                        modifier = androidx.compose.ui.Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.Icon(
+                        imageVector = if (opensUp) Icons.Filled.ArrowDropUp
+                        else Icons.Filled.ArrowDropDown,
+                        contentDescription = "Choose privilege source",
+                    )
+                }
+            },
         ) {
-            androidx.compose.foundation.layout.Row(
-                androidx.compose.ui.Modifier
-                    .fillMaxWidth()
-                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
-                    .background(com.portalpad.app.ui.theme.AbSurfaceElevated)
-                    .clickable { expanded = true }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-            ) {
-                androidx.compose.material3.Text(
-                    dropdownLabel,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodyLarge,
-                    modifier = androidx.compose.ui.Modifier.weight(1f),
-                )
-                androidx.compose.material3.Icon(
-                    imageVector = Icons.Filled.ArrowDropDown,
-                    contentDescription = "Choose privilege source",
-                )
-            }
-            androidx.compose.material3.DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-            ) {
-                androidx.compose.material3.DropdownMenuItem(
-                    text = { androidx.compose.material3.Text("None") },
-                    onClick = { expanded = false; selectMode(AccessMode.NONE) },
-                )
-                androidx.compose.material3.DropdownMenuItem(
-                    text = { androidx.compose.material3.Text("Authorize Shizuku") },
-                    onClick = { expanded = false; selectMode(AccessMode.SHIZUKU) },
-                )
-                androidx.compose.material3.DropdownMenuItem(
-                    text = { androidx.compose.material3.Text("Request Root") },
-                    onClick = { expanded = false; selectMode(AccessMode.ROOT) },
-                )
-            }
+            androidx.compose.material3.DropdownMenuItem(
+                text = { androidx.compose.material3.Text("None") },
+                onClick = { expanded = false; selectMode(AccessMode.NONE) },
+            )
+            androidx.compose.material3.HorizontalDivider(
+                color = com.portalpad.app.ui.theme.AbPrimaryDim.copy(alpha = 0.5f),
+            )
+            androidx.compose.material3.DropdownMenuItem(
+                text = { androidx.compose.material3.Text("Authorize Shizuku") },
+                onClick = { expanded = false; selectMode(AccessMode.SHIZUKU) },
+            )
+            androidx.compose.material3.HorizontalDivider(
+                color = com.portalpad.app.ui.theme.AbPrimaryDim.copy(alpha = 0.5f),
+            )
+            androidx.compose.material3.DropdownMenuItem(
+                text = { androidx.compose.material3.Text("Request Root") },
+                onClick = { expanded = false; selectMode(AccessMode.ROOT) },
+            )
         }
 
         // Status-aware action button. Its label adapts to the chosen source's
@@ -791,6 +817,11 @@ private fun PrivilegeSetupItem() {
             } else null
 
             androidx.compose.material3.AlertDialog(
+                modifier = Modifier.border(
+                    1.dp,
+                    com.portalpad.app.ui.theme.AbPrimaryDim,
+                    androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                ),
                 onDismissRequest = { notReadyPopup = null },
                 title = { androidx.compose.material3.Text(a.title) },
                 text = { androidx.compose.material3.Text(a.msg) },

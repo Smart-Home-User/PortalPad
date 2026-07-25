@@ -474,7 +474,15 @@ fun MediaControlsPanel(
             // (directional swipes + centre tap / long-press) for apps that ignore
             // D-pad navigation. Bordered pill so it reads as a button; labelled
             // "Input:" to avoid clashing with the "Mode:" access label up top.
-            Box(Modifier.align(Alignment.CenterStart)) {
+            com.portalpad.app.ui.common.AttachedDropdownBox(
+                expanded = inClusterMenuOpen,
+                onDismiss = { inClusterMenuOpen = false },
+                modifier = Modifier.align(Alignment.CenterStart),
+                // Pill-matched chrome (SH): the menu reads as part of this
+                // stylized control, not a settings menu that wandered in.
+                menuBackground = Color(0xFF1C1C20),
+                menuBorder = AbPrimary.copy(alpha = 0.62f),
+                anchor = { opensUp ->
                 Box(
                     Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -507,34 +515,32 @@ fun MediaControlsPanel(
                                 maxLines = 1,
                             )
                             Text(
-                                " \u25BE",
+                                if (opensUp) " \u25B4" else " \u25BE",
                                 color = if (inputMode != 0) AbPrimaryBright else Color(0xFF8E8E96),
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
                     }
                 }
-                androidx.compose.material3.DropdownMenu(
-                    expanded = inClusterMenuOpen,
-                    onDismissRequest = { inClusterMenuOpen = false },
-                ) {
-                    listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEach { (value, label) ->
-                        androidx.compose.material3.DropdownMenuItem(
-                            text = {
-                                Text(
-                                    label,
-                                    color = if (value == inputMode) AbPrimaryBright else AbOnSurface,
-                                    fontWeight = if (value == inputMode) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            },
-                            onClick = {
-                                com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                setInputMode(value)
-                                inClusterMenuOpen = false
-                            },
-                        )
+                },
+            ) {
+                    listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
+                        if (di > 0) {
+                            androidx.compose.material3.HorizontalDivider(
+                                color = AbPrimary.copy(alpha = 0.30f),
+                            )
+                        }
+                        com.portalpad.app.ui.common.CompactMenuRow(
+                            label = label,
+                            selected = value == inputMode,
+                            selectedColor = AbPrimaryBright,
+                            normalColor = AbOnSurface,
+                        ) {
+                            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+                            setInputMode(value)
+                            inClusterMenuOpen = false
+                        }
                     }
-                }
             }
             // Volume — vertical slider on the right. The whole group spans the
             // region's full height, so its top aligns with the power button's
@@ -899,7 +905,13 @@ fun MediaControlsPanel(
                             modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
                         )
                         // Slim "Input: Gesture ▾" pill, centered between the Mode label and the ▲.
-                        Box(Modifier.align(Alignment.TopCenter).padding(top = 26.dp)) {
+                        com.portalpad.app.ui.common.AttachedDropdownBox(
+                            expanded = overlayMenuOpen,
+                            onDismiss = { overlayMenuOpen = false },
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 26.dp),
+                            menuBackground = Color(0xFF1C1C20),
+                            menuBorder = AbPrimary.copy(alpha = 0.62f),
+                            anchor = { opensUp ->
                             androidx.compose.foundation.layout.Row(
                                 Modifier
                                     .clip(RoundedCornerShape(50))
@@ -919,29 +931,31 @@ fun MediaControlsPanel(
                                     fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                                Text(" \u25BE", color = AbPrimaryBright, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    if (opensUp) " \u25B4" else " \u25BE",
+                                    color = AbPrimaryBright,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                             }
-                            androidx.compose.material3.DropdownMenu(
-                                expanded = overlayMenuOpen,
-                                onDismissRequest = { overlayMenuOpen = false },
-                            ) {
-                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEach { (value, label) ->
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                label,
-                                                color = if (value == inputMode) AbPrimaryBright else AbOnSurface,
-                                                fontWeight = if (value == inputMode) FontWeight.SemiBold else FontWeight.Normal,
-                                            )
-                                        },
-                                        onClick = {
-                                            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                            setInputMode(value)
-                                            overlayMenuOpen = false
-                                        },
-                                    )
+                            },
+                        ) {
+                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
+                                    if (di > 0) {
+                                        androidx.compose.material3.HorizontalDivider(
+                                            color = AbPrimary.copy(alpha = 0.30f),
+                                        )
+                                    }
+                                    com.portalpad.app.ui.common.CompactMenuRow(
+                                        label = label,
+                                        selected = value == inputMode,
+                                        selectedColor = AbPrimaryBright,
+                                        normalColor = AbOnSurface,
+                                    ) {
+                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+                                        setInputMode(value)
+                                        overlayMenuOpen = false
+                                    }
                                 }
-                            }
                         }
                     }
                     // ─── Volume row (under the surface) ───────────────────────
@@ -1053,7 +1067,13 @@ fun MediaControlsPanel(
                         com.portalpad.app.ui.common.ModeStatusLabel(
                             modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
                         )
-                        Box(Modifier.align(Alignment.TopCenter).padding(top = 26.dp)) {
+                        com.portalpad.app.ui.common.AttachedDropdownBox(
+                            expanded = overlayMenuOpen,
+                            onDismiss = { overlayMenuOpen = false },
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 26.dp),
+                            menuBackground = Color(0xFF1C1C20),
+                            menuBorder = AbPrimary.copy(alpha = 0.62f),
+                            anchor = { opensUp ->
                             androidx.compose.foundation.layout.Row(
                                 Modifier
                                     .clip(RoundedCornerShape(50))
@@ -1073,29 +1093,31 @@ fun MediaControlsPanel(
                                     fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                                Text(" \u25BE", color = AbPrimaryBright, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    if (opensUp) " \u25B4" else " \u25BE",
+                                    color = AbPrimaryBright,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                             }
-                            androidx.compose.material3.DropdownMenu(
-                                expanded = overlayMenuOpen,
-                                onDismissRequest = { overlayMenuOpen = false },
-                            ) {
-                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEach { (value, label) ->
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                label,
-                                                color = if (value == inputMode) AbPrimaryBright else AbOnSurface,
-                                                fontWeight = if (value == inputMode) FontWeight.SemiBold else FontWeight.Normal,
-                                            )
-                                        },
-                                        onClick = {
-                                            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                            setInputMode(value)
-                                            overlayMenuOpen = false
-                                        },
-                                    )
+                            },
+                        ) {
+                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
+                                    if (di > 0) {
+                                        androidx.compose.material3.HorizontalDivider(
+                                            color = AbPrimary.copy(alpha = 0.30f),
+                                        )
+                                    }
+                                    com.portalpad.app.ui.common.CompactMenuRow(
+                                        label = label,
+                                        selected = value == inputMode,
+                                        selectedColor = AbPrimaryBright,
+                                        normalColor = AbOnSurface,
+                                    ) {
+                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+                                        setInputMode(value)
+                                        overlayMenuOpen = false
+                                    }
                                 }
-                            }
                         }
                     }
                     ReaderControls(
@@ -1398,6 +1420,11 @@ private fun ProgramKeysRow(
             .collectAsState(initial = null)
         val menuCtx = androidx.compose.ui.platform.LocalContext.current
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { menuFor = null },
             containerColor = AbSurfaceElevated,
             title = { Text(name, color = AbOnSurface) },
@@ -1480,6 +1507,11 @@ private fun ProgramKeysRow(
             }
         }
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { explainFor = null },
             containerColor = AbSurfaceElevated,
             title = { Text("Remapping this key", color = AbOnSurface) },
@@ -1542,6 +1574,11 @@ private fun ProgramKeysRow(
             mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(current))
         }
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { renaming = null },
             containerColor = AbSurfaceElevated,
             title = { Text("Rename key", color = AbOnSurface) },
@@ -1704,6 +1741,11 @@ private fun ProgKeyCustomizeDialog(
     var editing by remember { mutableStateOf<String?>(null) }
 
     androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = onDismiss,
         containerColor = AbSurfaceElevated,
         title = { Text("Key appearance", color = AbOnSurface) },

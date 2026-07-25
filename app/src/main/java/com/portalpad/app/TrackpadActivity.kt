@@ -4,8 +4,12 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.view.Display
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import android.util.Log
@@ -23,12 +27,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -172,6 +179,7 @@ class TrackpadActivity : PinnedDensityActivity() {
                 RestoreSessionOffer()
             }
         }
+        installPhoneImeBackGuard()
 
         // Auto-finish when the external display disconnects.
         //
@@ -376,6 +384,66 @@ class TrackpadActivity : PinnedDensityActivity() {
     }
 
     /**
+     * Samsung can report the phone IME's navigation-bar hide button as a normal
+     * cross-task Back when the editor itself lives on the external display. If
+     * that Back reaches TrackpadActivity, Android finishes PortalPad instead of
+     * merely lowering the keyboard. Consume it only while this window's real IME
+     * insets are visible; all ordinary Back presses keep their normal behavior.
+     */
+    private fun installPhoneImeBackGuard() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val decor = window.decorView
+                    val insets = ViewCompat.getRootWindowInsets(decor)
+                    val imeVisible = insets?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                    val imeBottom = insets
+                        ?.getInsets(WindowInsetsCompat.Type.ime())
+                        ?.bottom ?: 0
+                    if (imeVisible || imeBottom > 0) {
+                        // Clear this phone host's requested-visible state first,
+                        // then dismiss through the editor that really owns the
+                        // IME on the current external display. A server-only hide
+                        // removes Samsung's surface but leaves Chrome requesting
+                        // it, which is why it reappeared ~0.75s later.
+                        WindowInsetsControllerCompat(window, decor)
+                            .hide(WindowInsetsCompat.Type.ime())
+                        val ownerDismiss = injector.dismissDirectImeFromOwner()
+                        val serverHide = if (ownerDismiss) false
+                            else injector.hideNativeImeFromServer()
+                        val legacyHide = if (ownerDismiss) false else {
+                            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as?
+                                android.view.inputmethod.InputMethodManager
+                            runCatching {
+                                imm?.hideSoftInputFromWindow(decor.windowToken, 0) ?: false
+                            }.getOrDefault(false)
+                        }
+                        Log.i(
+                            TAG,
+                            "DIAG-NATIVEKB phone IME Back consumed " +
+                                "visible=$imeVisible bottom=$imeBottom " +
+                                "ownerDismiss=$ownerDismiss serverHide=$serverHide " +
+                                "legacyHide=$legacyHide",
+                        )
+                        return
+                    }
+
+                    // No phone keyboard is visible, so this is a genuine Back.
+                    // Temporarily step out of the dispatcher to invoke the next
+                    // enabled callback (or ComponentActivity's normal fallback).
+                    isEnabled = false
+                    try {
+                        onBackPressedDispatcher.onBackPressed()
+                    } finally {
+                        if (!isFinishing && !isDestroyed) isEnabled = true
+                    }
+                }
+            },
+        )
+    }
+
+    /**
      * Active MediaSession with LOCAL playback. Gives the system a focus-
      * independent volume-key target (our window is FLAG_NOT_FOCUSABLE) so
      * hardware volume keys survive a screen-off→on cycle, while showing the
@@ -392,15 +460,58 @@ class TrackpadActivity : PinnedDensityActivity() {
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build(),
             )
+            // Volume-routing decoy only. PortalPad does not own playback, so it
+            // must not expose transport controls or let an OEM media key fall
+            // through to this non-focusable Activity. Remote play/pause uses
+            // PortalPadApp.media; disconnect pause remains in the foreground
+            // service's audio-focus teardown path.
+            session.setCallback(
+                object : android.media.session.MediaSession.Callback() {
+                    override fun onMediaButtonEvent(
+                        mediaButtonIntent: android.content.Intent,
+                    ): Boolean {
+                        val key = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                            mediaButtonIntent.getParcelableExtra(
+                                android.content.Intent.EXTRA_KEY_EVENT,
+                                android.view.KeyEvent::class.java,
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            mediaButtonIntent.getParcelableExtra(
+                                android.content.Intent.EXTRA_KEY_EVENT,
+                            )
+                        }
+                        Log.w(
+                            TAG,
+                            "DIAG-MEDIA-GUARD consumed decoy media key=" +
+                                "${key?.keyCode} action=${key?.action}",
+                        )
+                        return true
+                    }
+
+                    override fun onPlay() {
+                        Log.w(TAG, "DIAG-MEDIA-GUARD ignored decoy onPlay")
+                    }
+
+                    override fun onPause() {
+                        Log.w(TAG, "DIAG-MEDIA-GUARD ignored decoy onPause")
+                    }
+                },
+            )
             session.setPlaybackState(
                 android.media.session.PlaybackState.Builder()
                     .setState(android.media.session.PlaybackState.STATE_PLAYING, 0L, 1f)
+                    // Samsung also uses the advertised transport capability when
+                    // deciding whether this local session is a valid independent
+                    // volume-key target. Keep PLAY_PAUSE advertised for routing,
+                    // but the callback above consumes it: the decoy can never
+                    // start/stop media or strand a key on our nonfocusable window.
                     .setActions(android.media.session.PlaybackState.ACTION_PLAY_PAUSE)
                     .build(),
             )
             session.isActive = true
             volumeSession = session
-            Log.d(TAG, "Volume MediaSession active (local)")
+            Log.d(TAG, "Volume MediaSession active (local, guarded PLAY_PAUSE routing)")
         }.onFailure { Log.w(TAG, "Volume MediaSession setup failed", it) }
     }
 
@@ -475,11 +586,19 @@ class TrackpadActivity : PinnedDensityActivity() {
 
     override fun onResume() {
         super.onResume()
+        inputInterfaceForeground = true
+        // Suppression gate input changed - the a11y service re-evaluates whether
+        // the system keyboard should stay off the phone screen.
+        runCatching {
+            com.portalpad.app.service.PortalPadAccessibilityService.instance
+                ?.refreshSoftKeyboardSuppression()
+        }
         applyForcedOrientation()
         // Refresh privilege state so the trackpad banner reflects any changes
         // since the trackpad was last visible (e.g. user enabled Shizuku in the
         // Shizuku app, granted root, or toggled Accessibility).
         app.shizuku.refresh()
+        var accessReadyAfterRefresh = false
         kotlinx.coroutines.runBlocking {
             val mode = app.prefs.accessMode.first()
             // Strict opt-in: only probe root when Root is the selected mode.
@@ -489,6 +608,41 @@ class TrackpadActivity : PinnedDensityActivity() {
             if (mode == com.portalpad.app.data.AccessMode.SHIZUKU && app.shizuku.isReady) {
                 app.shizukuClickBackend.bind()
             }
+            accessReadyAfterRefresh = when (mode) {
+                com.portalpad.app.data.AccessMode.SHIZUKU -> app.shizuku.isReady
+                com.portalpad.app.data.AccessMode.ROOT -> app.root.isReady
+                else -> false
+            }
+        }
+        // Returning from Relay is not the display/Shizuku recovery churn for
+        // which the focusability watcher deliberately waits 1.5s. At this point
+        // the same external session is already healthy, and leaving this phone
+        // window focusable during that delay steals focus from Chrome and makes
+        // its native IME vanish. Restore NOT_FOCUSABLE immediately, but only for
+        // this tightly bounded healthy Relay-return case. The normal watcher
+        // remains the safety authority for disconnect/recovery transitions.
+        val sinceRelay = android.os.SystemClock.elapsedRealtime() - app.relayClosedAt
+        if (
+            sinceRelay in 0..3000 &&
+            app.externalDisplayId.value != null &&
+            accessReadyAfterRefresh &&
+            !displaySubpageOpen.value
+        ) {
+            setWindowFocusable(false)
+            // Trackpad may have been the phone-side IME control target before
+            // Relay opened (Direct mode). Clear that retained visibility bit
+            // while the window is now NOT_FOCUSABLE; otherwise Samsung honors
+            // it as Relay disappears and reopens HoneyBoard against a null/dead
+            // editor. The handoff coordinator restores the selected route only
+            // after this host-clear and Relay's actual window detachment meet.
+            WindowInsetsControllerCompat(window, window.decorView)
+                .hide(WindowInsetsCompat.Type.ime())
+            val handoff = injector.markPhoneImeHostClearedAfterRelay()
+            Log.i(
+                TAG,
+                "DIAG-NATIVEKB relay return: immediate NOT_FOCUSABLE " +
+                    "sinceRelay=${sinceRelay}ms handoff=$handoff",
+            )
         }
         // Rebuild the volume session on EVERY resume — not just create-if-absent.
         // Returning from Settings (e.g. folder-window customization) leaves the
@@ -556,8 +710,37 @@ class TrackpadActivity : PinnedDensityActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        inputInterfaceForeground = false
+        // The floating keyboard is scoped to the trackpad/air-mouse/remote
+        // interface (SH): leaving it - home, app switch, another PortalPad page -
+        // takes the keyboard down with it. Cheap no-op when it isn't showing.
+        // The log line disambiguates mystery #8 captures: without it, a silent
+        // trace can't tell "onPause never fired" from "fired, kb wasn't up".
+        android.util.Log.i(
+            TAG,
+            "DIAG-KBSTATE onPause: interface backgrounded, " +
+                "floating visible=${com.portalpad.app.presentation.FloatingKeyboardOverlay.isVisible()}",
+        )
+        runCatching { com.portalpad.app.presentation.FloatingKeyboardOverlay.dismiss() }
+        // Leaving the interface restores the system keyboard (AUTO) so typing in
+        // ordinary phone apps works while PortalPad idles in the background.
+        runCatching {
+            com.portalpad.app.service.PortalPadAccessibilityService.instance
+                ?.refreshSoftKeyboardSuppression()
+        }
+    }
+
     companion object {
         private const val TAG = "TrackpadActivity"
+        /** True while the trackpad/air-mouse/remote interface is the foreground
+         *  activity. The a11y floating-keyboard branch gates on this so a field
+         *  tap can only raise the keyboard over the input interface, never over
+         *  the home screen or another app. */
+        @Volatile
+        var inputInterfaceForeground: Boolean = false
+            private set
         const val EXTRA_MODE = "mode"
         const val MODE_TRACKPAD = "trackpad"
         const val MODE_MEDIA = "media"
@@ -608,6 +791,51 @@ private fun launchSettingsOnPhone(ctx: android.content.Context, extraFlags: Int 
     }
     runCatching { ctx.startActivity(intent, opts.toBundle()) }
         .onFailure { runCatching { ctx.startActivity(intent) } }
+}
+
+/**
+ * The keyboard pill always opens the typing page. Route it through the
+ * accessibility service when available so the page inherits the active
+ * external editor's text and caret; direct activity launch has no node to
+ * read, which was why manual opens were blank. A blank page remains a safe
+ * fallback before accessibility is connected or when no external field is
+ * focused.
+ */
+private fun openTypingPageFromKeyboardButton(
+    app: PortalPadApp,
+    temporaryRelay: Boolean = false,
+    startOnAndroid: Boolean = false,
+    restoreExternalRouteOnClose: Boolean = false,
+) {
+    // Null means the VD has not reported its id yet. The service then scans the
+    // active non-phone display instead of mistaking the physical-display id for
+    // the app-hosting virtual display.
+    val displayId = app.virtualDisplayId
+    val a11y = com.portalpad.app.service.PortalPadAccessibilityService.instance
+    if (a11y != null) {
+        a11y.openRelayForFocusedExternalField(
+            displayId = displayId,
+            temporaryRelay = temporaryRelay,
+            startOnAndroid = startOnAndroid,
+            restoreExternalRouteOnClose = restoreExternalRouteOnClose,
+        )
+        return
+    }
+    app.startActivity(
+        android.content.Intent(app, KeyboardRelayActivity::class.java)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            .apply {
+                if (temporaryRelay) {
+                    putExtra(KeyboardRelayActivity.EXTRA_TEMPORARY_RELAY, true)
+                    putExtra(KeyboardRelayActivity.EXTRA_START_ON_ANDROID, startOnAndroid)
+                    putExtra(
+                        KeyboardRelayActivity.EXTRA_RESTORE_EXTERNAL_ROUTE,
+                        restoreExternalRouteOnClose,
+                    )
+                }
+            },
+        android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0).toBundle(),
+    )
 }
 
 @Composable
@@ -685,6 +913,11 @@ private fun RestoreSessionOffer() {
 
     val count = offer ?: return
     androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = { offer = null },
         containerColor = com.portalpad.app.ui.theme.AbSurfaceElevated,
         title = { androidx.compose.material3.Text("Restore last session?", color = com.portalpad.app.ui.theme.AbOnSurface) },
@@ -919,6 +1152,15 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
     val keyboardOnExternal = app.prefs.bool(
         com.portalpad.app.data.PreferencesRepository.Keys.IME_ON_EXTERNAL, false,
     ).collectAsState(initial = false).value
+    val autoOpenRelayOnField = app.prefs.bool(
+        com.portalpad.app.data.PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD, true,
+    ).collectAsState(initial = true).value
+    val portalPadKbOnDisplay = app.prefs.bool(
+        com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_ON_DISPLAY, false,
+    ).collectAsState(initial = false).value
+    val portalPadKbFloating = app.prefs.bool(
+        com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_FLOATING, false,
+    ).collectAsState(initial = false).value
     val tapToClick = app.prefs.bool(
         com.portalpad.app.data.PreferencesRepository.Keys.TAP_TO_CLICK, true,
     ).collectAsState(initial = true).value
@@ -1012,6 +1254,89 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
     val showControls = remember { mutableStateOf(false) }
     val showDisplaySubpage = remember { mutableStateOf(false) }
     val showKeyboardMenu = remember { mutableStateOf(false) }
+    val showKeyboardModePicker = remember { mutableStateOf(false) }
+    // Direct and External are native field-tap modes, so the keyboard button
+    // cannot show you "your" keyboard: there is no page for them. Both are
+    // Android-family, so both fall back to the Android page.
+    val nativeKeyboardMode = keyboardOnExternal || !autoOpenRelayOnField
+
+    fun openTemporaryRelay(startOnAndroid: Boolean) {
+        openTypingPageFromKeyboardButton(
+            app = app,
+            temporaryRelay = true,
+            startOnAndroid = startOnAndroid,
+            restoreExternalRouteOnClose = keyboardOnExternal,
+        )
+    }
+
+    /**
+     * What the keyboard button opens.
+     *
+     * There are two ways into a keyboard and they do different jobs. Tapping a
+     * text field ON THE DISPLAY runs whichever mode you chose, with whatever
+     * behaviour that mode has. Tapping the button ON THE PHONE is a deliberate "I
+     * want to type now", so it opens the page its FAMILY can rely on: the
+     * PortalPad page for PortalPad modes, the Android text-box page for Android
+     * modes.
+     *
+     * This used to raise a dialog asking which page you wanted. You have already
+     * answered that by choosing a preferred keyboard, and asking again at the
+     * moment you reach to type is asking a question twice. The dialog also
+     * offered a live Direct/External switch, which the preferred-keyboard picker
+     * now covers one long-press away.
+     *
+     * Custom and Text box both land here as a non-temporary open, and the Relay
+     * picks its own landing tab from the stored preference, so the Android
+     * text-box mode reaches its own page without being named here.
+     */
+    fun openPageForCurrentFamily() {
+        // THE EXCEPTION. Every other mode gets a page, because its keyboard either
+        // lives on the phone already or cannot be summoned without a focused
+        // field. This one has a keyboard the button can actually raise, and it is
+        // useful with nothing focused at all — the numeric pad and calculator do
+        // not need a text field to be worth opening. So here the button does what
+        // the Controls page promises and brings up the keyboard you chose.
+        if (portalPadKbFloating) {
+            // Floating keyboard is the SAME exception as on-display: the button
+            // can raise it with nothing focused, and typing goes to whatever
+            // field has accessibility focus (the one you tapped on the display).
+            // No external display needed to bring it up on the phone.
+            android.util.Log.i(
+                "PortalPadNativeKb",
+                "DIAG-NATIVEKB button -> floating keyboard",
+            )
+            com.portalpad.app.presentation.FloatingKeyboardOverlay.toggle(app)
+            return
+        }
+        if (portalPadKbOnDisplay) {
+            val disp = app.virtualDisplayId ?: app.externalDisplayId.value
+            if (disp == null) {
+                showClickToast(app, "Connect the external display first")
+            } else {
+                android.util.Log.i(
+                    "PortalPadNativeKb",
+                    "DIAG-NATIVEKB button -> on-display keyboard disp=$disp",
+                )
+                // toggle(), not show(): pressed by hand with no field involved,
+                // this is the manual show/hide that replaces the old menu row.
+                com.portalpad.app.presentation.ExternalKeyboardProbe.toggle(app, disp)
+            }
+            return
+        }
+        if (nativeKeyboardMode) {
+            android.util.Log.i(
+                "PortalPadNativeKb",
+                "DIAG-NATIVEKB native mode -> Android text box page " +
+                    "(external=$keyboardOnExternal)",
+            )
+            // Temporary: a fallback page must never rewrite the Direct or
+            // External preference that sent you to it.
+            openTemporaryRelay(startOnAndroid = true)
+        } else {
+            openTypingPageFromKeyboardButton(app)
+        }
+    }
+
     val airMouse = remember {
         com.portalpad.app.service.AirMouseController(app, app.injector)
     }
@@ -1102,8 +1427,10 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             override fun onTap() = injector.leftClick()
             override fun onSecondaryTap() = injector.rightClick()
             override fun onDoubleTap() = injector.doubleClick()
-            override fun onLongPressStart() {}
-            override fun onLongPressEnd() {}
+            // Streaming hold: continuous seek while holding the keyboard's
+            // ◀◀/▶▶ (no-op when the cursor is anywhere else).
+            override fun onLongPressStart() = injector.kbSeekHoldStart()
+            override fun onLongPressEnd() = injector.kbSeekHoldEnd()
             override fun onScroll(dx: Float, dy: Float) = injector.scroll(dx, dy)
             override fun onDragStart(captionMove: Boolean) = injector.dragStart(captionMove)
             override fun onDragMove(dx: Float, dy: Float) = injector.dragMove(dx, dy)
@@ -1482,37 +1809,26 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             // Tap behavior depends on the keyboard-display preference:
             //  • Glasses → route the system keyboard to the glasses; the user
             //          taps a text field there to type (no relay window).
-            //  • Phone   → force the NATIVE phone keyboard to show on the
-            //          currently focused glasses field. If that fails (some
-            //          fields/Android versions refuse a forced show), fall back
-            //          to the relay page as the reliable recourse.
+            // The normal button opens the typing page only for modes that use it.
+            //
+            // It used to branch: in direct mode it focused the external field by
+            // node and stopped there. That looked like a dead button — in direct
+            // mode the field tap has already raised the phone keyboard, so
+            // re-focusing it produces no visible change, and there was no way to
+            // reach the typing page at all. The page is also where the keyboard
+            // dropdown lives, so "the button does nothing" meant "the mode picker
+            // is unreachable from the trackpad".
+            //
+            // In direct and external-display mode you don't need this button to
+            // type (tap the field), which leaves it exactly one useful job.
             // Null = pill hidden.
             onKeyboard = if (showKeyboardButton) ({
-                if (keyboardOnExternal) {
-                    app.injector.showImeOnExternal()
-                    android.widget.Toast.makeText(
-                        app,
-                        "Keyboard on the glasses — tap a text field there to type",
-                        android.widget.Toast.LENGTH_SHORT,
-                    ).show()
-                } else {
-                    // Phone mode: try to raise the native keyboard on the phone
-                    // for the focused glasses field. Routing already resolves to
-                    // display 0; this forces the show the field didn't auto-do.
-                    val shown = app.injector.forceShowImeOnPhone()
-                    if (!shown) {
-                        // Fallback: open the phone-side relay so the user can
-                        // still type if the native forced-show was refused.
-                        val relayOpts = android.app.ActivityOptions.makeBasic()
-                            .setLaunchDisplayId(0)
-                            .toBundle()
-                        app.startActivity(
-                            android.content.Intent(app, KeyboardRelayActivity::class.java)
-                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                            relayOpts,
-                        )
-                    }
-                }
+                android.util.Log.i(
+                    "PortalPadNativeKb",
+                    "DIAG-NATIVEKB button → typing page (onExternal=$keyboardOnExternal " +
+                        "autoOpenRelay=${app.injector.autoOpenRelayEnabled})",
+                )
+                openPageForCurrentFamily()
             }) else null,
             onHomeLongPress = { longPressMenuTarget = "home" },
             onBackLongPress = { longPressMenuTarget = "back" },
@@ -1557,10 +1873,23 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
         )
     }
 
+
     // Keyboard button long-press menu (styled like the Home/Back menus).
     if (showKeyboardMenu.value) {
         KeyboardLongPressMenu(
-            keyboardOnExternal = keyboardOnExternal,
+            onChooseKeyboard = {
+                showKeyboardMenu.value = false
+                showKeyboardModePicker.value = true
+            },
+            onOpenTypingPage = {
+                showKeyboardMenu.value = false
+                // ALWAYS the PortalPad with-text-box page (SH): the row says
+                // "typing page" and that IS this page - the floating and
+                // on-display keyboards have their own raise paths (field tap /
+                // the keyboard button). Temporary: never rewrites the chosen
+                // keyboard mode.
+                openTemporaryRelay(startOnAndroid = false)
+            },
             onAndroidKeyboardSettings = {
                 showKeyboardMenu.value = false
                 val action = android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS
@@ -1599,20 +1928,20 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
                 }
             },
             onShowKeyboardOnExternal = {
+                // Opens Settings rather than flipping IME_ON_EXTERNAL directly.
+                // That pref is now one of four states owned by the keyboard
+                // dropdown; toggling it from here would drop the user into
+                // whichever phone-side option they last used, with no way to see
+                // which one they'd landed on.
                 showKeyboardMenu.value = false
-                val newValue = !keyboardOnExternal
-                scope.launch {
-                    app.prefs.setBool(
-                        com.portalpad.app.data.PreferencesRepository.Keys.IME_ON_EXTERNAL,
-                        newValue,
-                    )
-                }
-                android.widget.Toast.makeText(
-                    app,
-                    if (newValue) "Keyboard button → keyboard on the glasses"
-                    else "Keyboard button → use phone as a keyboard",
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
+                app.startActivity(
+                    android.content.Intent(app, MainActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(MainActivity.EXTRA_OPEN_CONTROLS, true),
+                    android.app.ActivityOptions.makeBasic()
+                        .setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY)
+                        .toBundle(),
+                )
             },
             onCustomize = {
                 showKeyboardMenu.value = false
@@ -1628,6 +1957,10 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             },
             onDismiss = { showKeyboardMenu.value = false },
         )
+    }
+
+    if (showKeyboardModePicker.value) {
+        KeyboardModePickerPopup(onDismiss = { showKeyboardModePicker.value = false })
     }
 
     if (showAppDrawer) {
@@ -1915,10 +2248,78 @@ private fun MenuRow(label: String, onClick: () -> Unit) {
     )
 }
 
+/** Family label inside [KeyboardLongPressMenu]. Names match the dropdown's own
+ *  group headers so the two controls describe the same split the same way. */
+@Composable
+private fun MenuSection(label: String) {
+    androidx.compose.material3.Text(
+        label,
+        color = com.portalpad.app.ui.theme.AbOnSurfaceMuted,
+        style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+        modifier = androidx.compose.ui.Modifier.padding(start = 6.dp, top = 6.dp),
+    )
+}
+
+/**
+ * The preferred-keyboard choice, reachable without leaving the trackpad.
+ *
+ * Its OWN popup, opened after the long-press menu closes rather than expanded
+ * inside it. The picker is itself a dropdown, and a dropdown inside a menu inside
+ * a popup competes for both width and dismiss handling — three layers deep, the
+ * outer one swallows the taps meant for the inner. Sequential costs one tap and
+ * has none of that.
+ */
+@Composable
+private fun KeyboardModePickerPopup(onDismiss: () -> Unit) {
+    var shown by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(com.portalpad.app.ui.common.KeyboardMode.CUSTOM)
+    }
+    androidx.compose.ui.window.Popup(
+        alignment = androidx.compose.ui.Alignment.Center,
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+    ) {
+        androidx.compose.foundation.layout.Column(
+            modifier = androidx.compose.ui.Modifier
+                .width(320.dp)
+                .clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+                .background(com.portalpad.app.ui.theme.AbSurface)
+                .border(
+                    1.dp,
+                    com.portalpad.app.ui.theme.AbPrimaryDim,
+                    androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+                )
+                .heightIn(max = 680.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
+        ) {
+            androidx.compose.material3.Text(
+                "Choose preferred keyboard",
+                color = com.portalpad.app.ui.theme.AbOnSurface,
+                style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+            )
+            androidx.compose.material3.Text(
+                "Which keyboard you get when you tap a text field on the external display.",
+                color = com.portalpad.app.ui.theme.AbOnSurfaceMuted,
+                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+            )
+            com.portalpad.app.ui.common.KeyboardModeList(
+                onSelectionShown = { shown = it },
+            )
+            // Notes track the picker live, so the choice can be read before it is
+            // committed rather than after leaving the page to find out.
+            com.portalpad.app.ui.common.KeyboardModeNotes(shown)
+            MenuRow("Done", onDismiss)
+        }
+    }
+}
+
 /** Keyboard pill long-press menu — mirrors [ButtonLongPressMenu]'s style. */
 @Composable
 private fun KeyboardLongPressMenu(
-    keyboardOnExternal: Boolean,
+    onChooseKeyboard: () -> Unit,
+    onOpenTypingPage: () -> Unit,
     onAndroidKeyboardSettings: () -> Unit,
     onSwitchKeyboard: () -> Unit,
     onShowKeyboardOnExternal: () -> Unit,
@@ -1942,6 +2343,14 @@ private fun KeyboardLongPressMenu(
                     com.portalpad.app.ui.theme.AbPrimaryDim,
                     androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
                 )
+                // Sized to FIT, not to scroll. Content is roughly 583dp: eight
+                // rows at ~50, three section labels, the title, a divider and the
+                // gaps between them. The old 520 cap was set without doing that
+                // arithmetic, so it clipped by ~60 and scrolled for no reason. The
+                // cap stays as a floor-of-last-resort for small screens or large
+                // system font sizes, where scrolling beats being unreachable.
+                .heightIn(max = 640.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(8.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
         ) {
@@ -1954,15 +2363,35 @@ private fun KeyboardLongPressMenu(
                     .fillMaxWidth()
                     .padding(top = 4.dp, bottom = 2.dp),
             )
+            // Governs BOTH families, so it sits above the grouping rather than
+            // inside either one.
+            MenuRow("Choose preferred keyboard", onChooseKeyboard)
+            MenuSection("PortalPad")
+            // Always-available route to the relay page. With the native path as
+            // the default, a tap on the button normally raises the phone keyboard
+            // and never shows this page — so this is how you reach it (and its
+            // per-tab settings) deliberately.
+            MenuRow("Open typing page", onOpenTypingPage)
+            MenuSection("Android")
+            // "Switch Keyboard" sat next to a preferred-keyboard control that can
+            // be set to PortalPad, and does NOT switch to PortalPad's keyboard —
+            // it opens Android's IME picker. That was a wrong affordance, not just
+            // a vague label, and it now reads consistently with the row below it.
+            MenuRow("Switch Android Keyboard", onSwitchKeyboard)
             MenuRow("Android Keyboard Settings", onAndroidKeyboardSettings)
-            MenuRow("Switch Keyboard", onSwitchKeyboard)
-            MenuRow(
-                "Show Keyboard on External Display:  " +
-                    if (keyboardOnExternal) "On" else "Off",
-                onShowKeyboardOnExternal,
-            )
+            MenuSection("This button")
             MenuRow("Customize appearance", onCustomize)
             MenuRow("Reorder buttons", onReorder)
+            androidx.compose.material3.HorizontalDivider(
+                color = com.portalpad.app.ui.theme.AbPrimaryDim.copy(alpha = 0.5f),
+                modifier = androidx.compose.ui.Modifier.padding(vertical = 2.dp),
+            )
+            // Renamed again (was "All keyboard settings"): the row opens the
+            // CONTROLS page (EXTRA_OPEN_CONTROLS), so the old label named the
+            // content you'd find there, not the destination - same failure class
+            // as the "Window top bar" button that acted on a different bar.
+            // Verb-first like its sibling "Open typing page".
+            MenuRow("Open Controls page", onShowKeyboardOnExternal)
         }
     }
 }

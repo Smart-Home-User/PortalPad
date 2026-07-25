@@ -117,6 +117,11 @@ private fun LogcatScreen(onClose: () -> Unit) {
 
     if (showConsent == true) {
         AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { showConsent = false; onClose() },
             containerColor = AbSurfaceElevated,
             title = { Text("View internal logs?", color = AbOnSurface) },
@@ -234,6 +239,11 @@ private fun LogcatScreen(onClose: () -> Unit) {
 
             if (showStopConfirm) {
                 AlertDialog(
+                    modifier = Modifier.border(
+                        1.dp,
+                        com.portalpad.app.ui.theme.AbPrimaryDim,
+                        androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                    ),
                     onDismissRequest = { showStopConfirm = false },
                     containerColor = AbSurfaceElevated,
                     title = { Text("Stop capture?", color = AbOnSurface) },

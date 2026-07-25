@@ -36,6 +36,20 @@ class WallpaperActivity : ComponentActivity() {
         // the glasses disconnect and the system migrates the orphaned task), it
         // would hijack the phone screen. Refuse to run there — finish instead.
         if (isOnDefaultDisplay()) { finish(); return }
+        // This backdrop has no text fields and must NEVER summon a keyboard.
+        //
+        // EVIDENCE (kb1.txt, 2026-07-19): with no soft-input mode declared, this
+        // window reached IMMS as softInputMode=STATE_UNSPECIFIED|ADJUST_PAN, and
+        // Samsung decided for itself — "startInputOrWindowGainedFocus ...
+        // mSelfReportedDisplayId=44" from our own uid, then "IME window vis: 3",
+        // i.e. a keyboard on screen with no text field anywhere. It fired every
+        // time this window took focus: at session start, and again each time the
+        // typing page closed and focus returned here.
+        runCatching {
+            window.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
+            )
+        }
         val app = applicationContext as PortalPadApp
         // Read the selected wallpaper + custom path SYNCHRONOUSLY up front so the
         // very first composition already knows what to draw. Without this, the two

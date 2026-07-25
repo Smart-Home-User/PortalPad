@@ -18,28 +18,30 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.drawWithContent
@@ -54,18 +56,18 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.TextRange
@@ -76,9 +78,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import android.view.KeyEvent
 import com.portalpad.app.service.InputInjector
+import com.portalpad.app.ui.common.MenuScrollThumb
 import com.portalpad.app.service.PortalPadAccessibilityService
 import com.portalpad.app.ui.theme.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -99,7 +103,8 @@ import kotlin.math.roundToInt
  *   focus to recover. This is the cost of live typing vs. buffer-and-send.
  * - Live search also rides [InputInjector.setSearchQuery] (a StateFlow side
  *   channel, no focus impact) for PortalPad's own on-display search overlay
- * - "Send Enter" submits the search / injects a real ENTER
+ * - The top-bar send icon flushes any pending text, injects a real ENTER, and
+ *   closes the page
  * - Close button (or Back) dismisses
  *
  * Limitations of the relay model (honestly stated):
@@ -115,6 +120,14 @@ class KeyboardRelayActivity : PinnedDensityActivity() {
 
     private val app get() = application as PortalPadApp
     private val injector get() = app.injector
+    private var launchedOnAndroidTab = false
+    private var temporaryRelay = false
+    private var restoreExternalRouteOnClose = false
+    private var ownedPhoneImeCleanedUp = false
+    private var relayImeSession = 0L
+    private var nativeHandoffToken = 0L
+    private var handoffCompletionScheduled = false
+    @Volatile private var closing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,12 +140,92 @@ class KeyboardRelayActivity : PinnedDensityActivity() {
         // (-1 = absent/unusable → RelayScreen falls back to end-of-text).
         val selS = intent?.getIntExtra(EXTRA_CARET_START, -1) ?: -1
         val selE = intent?.getIntExtra(EXTRA_CARET_END, -1) ?: -1
+        temporaryRelay = intent?.getBooleanExtra(EXTRA_TEMPORARY_RELAY, false) ?: false
+        restoreExternalRouteOnClose =
+            intent?.getBooleanExtra(EXTRA_RESTORE_EXTERNAL_ROUTE, false) ?: false
+        relayImeSession = injector.beginRelayImeSession()
+        // Which keyboard this page opens on, resolved SYNCHRONOUSLY here rather
+        // than collected inside the composable.
+        //
+        // BUG THIS FIXES: collectAsState(initial = false) hands the first
+        // composition a PLACEHOLDER before DataStore has read anything. A
+        // LaunchedEffect seeding "once" off that placeholder always seeded
+        // Custom, and its own already-seeded guard then discarded the real value
+        // when it arrived a moment later — so "Android keyboard (with text box)"
+        // landed on the Custom tab every single time.
+        //
+        // Only the "with text box" mode actually lands on the Android keyboard.
+        // Custom, direct and external-display all land on Custom: the last two
+        // have no page of their own, so arriving here is a detour (via the
+        // keyboard button) and the sensible thing to hand the user is PortalPad's
+        // own keyboard rather than whichever tab they last used months ago.
+        val storedStartOnAndroid = runCatching {
+            kotlinx.coroutines.runBlocking {
+                val p = app.prefs
+                val mode = com.portalpad.app.ui.common.KeyboardMode.of(
+                    onExternal = p.bool(
+                        com.portalpad.app.data.PreferencesRepository.Keys.IME_ON_EXTERNAL,
+                        default = false,
+                    ).first(),
+                    autoOpen = p.bool(
+                        com.portalpad.app.data.PreferencesRepository.Keys.AUTO_OPEN_RELAY_ON_FIELD,
+                        default = true,
+                    ).first(),
+                    androidTab = p.bool(
+                        com.portalpad.app.data.PreferencesRepository.Keys.RELAY_OPENS_ON_ANDROID_TAB,
+                        default = false,
+                    ).first(),
+                    ppOnDisplay = p.bool(
+                        com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_ON_DISPLAY,
+                        default = false,
+                    ).first(),
+                    ppFloating = p.bool(
+                        com.portalpad.app.data.PreferencesRepository.Keys.PORTALPAD_KB_FLOATING,
+                        default = false,
+                    ).first(),
+                )
+                mode == com.portalpad.app.ui.common.KeyboardMode.TEXT_BOX
+            }
+        }.getOrDefault(false)
+        // The temporary fallback popup explicitly chooses which of the two
+        // Relay-compatible keyboards to start with. Normal launches continue
+        // to resolve solely from the saved preference.
+        val startOnAndroid = if (intent?.hasExtra(EXTRA_START_ON_ANDROID) == true) {
+            intent?.getBooleanExtra(EXTRA_START_ON_ANDROID, false) ?: false
+        } else {
+            storedStartOnAndroid
+        }
+        launchedOnAndroidTab = startOnAndroid
         setContent {
             PortalPadTheme {
-                RelayScreen(injector, prefill, selS, selE) { finish() }
+                RelayScreen(
+                    injector = injector,
+                    initialText = prefill,
+                    initialSelStart = selS,
+                    initialSelEnd = selE,
+                    startOnAndroid = startOnAndroid,
+                    temporaryRelay = temporaryRelay,
+                    canReclaimTextBoxFocus = {
+                        !closing && !isFinishing && !isDestroyed &&
+                            injector.isRelayImeSessionActive(relayImeSession)
+                    },
+                    onBeginClose = {
+                        // The composable first removes its editor and cancels
+                        // every local focus/show path. Mark the Activity closing
+                        // at that same instant so lifecycle/window-focus work
+                        // cannot reclaim the dying Text Box during its grace
+                        // frame, then start the idempotent phone-IME cleanup.
+                        closing = true
+                        beginNativeHandoffIfNeeded()
+                        cleanupOwnedPhoneIme("staged-compose-teardown")
+                    },
+                    onClose = { finish() },
+                )
             }
         }
-        finishWhenExternalDisplayGone()
+        // showBanner=false: the relay renders its own DisconnectBanner in-tree
+        // (with a custom return action), so it must not also get the base overlay.
+        finishWhenExternalDisplayGone(showBanner = false)
     }
 
     companion object {
@@ -145,11 +238,17 @@ class KeyboardRelayActivity : PinnedDensityActivity() {
          *  instead of end-of-text. -1 = unknown (fall back to end). */
         const val EXTRA_CARET_START = "caret_start"
         const val EXTRA_CARET_END = "caret_end"
+        const val EXTRA_TEMPORARY_RELAY = "temporary_relay"
+        const val EXTRA_START_ON_ANDROID = "start_on_android"
+        const val EXTRA_RESTORE_EXTERNAL_ROUTE = "restore_external_route"
     }
 
     override fun onResume() {
         super.onResume()
-        android.util.Log.w("DIAG-RELAY", "onResume")
+        android.util.Log.w(
+            "DIAG-RELAY",
+            "onResume startOnAndroid=$launchedOnAndroidTab temporary=$temporaryRelay",
+        )
         applyForcedOrientation()
         // Tell the auto-open poller the relay is up so it goes dormant and can't
         // re-trigger itself while we're typing.
@@ -160,7 +259,7 @@ class KeyboardRelayActivity : PinnedDensityActivity() {
         // an IME (policy=HIDE), which stops Chrome on the VD from requesting
         // IME placement that would otherwise collapse the phone keyboard
         // after each keystroke (HIDE_DISPLAY_IME_POLICY_HIDE in the trace).
-        injector.setRelayImeMode(true)
+        injector.resumeRelayImeSession(relayImeSession)
     }
 
     override fun onPause() {
@@ -171,17 +270,139 @@ class KeyboardRelayActivity : PinnedDensityActivity() {
         // moment it existed for (measured: refocus at +265ms after onPause,
         // destroy at +513ms — dropdown relaunch-killed with the skip asleep).
         (application as? PortalPadApp)?.relayClosedAt = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.w(
+            "DIAG-RELAY",
+            "onPause startOnAndroid=$launchedOnAndroidTab temporary=$temporaryRelay " +
+                "restoreExternal=$restoreExternalRouteOnClose",
+        )
+        // The Text Box page owns a phone-side editor. A show request can finish
+        // asynchronously after this Activity is already going away, leaving
+        // HoneyBoard attached to a dead Relay InputConnection and poisoning the
+        // next Direct session. End the local editor session before destruction.
+        if (isFinishing) {
+            closing = true
+            beginNativeHandoffIfNeeded()
+            cleanupOwnedPhoneIme("onPause-finishing")
+        }
+        // Release Relay's suppression now, while this page begins closing. Do
+        // not change the external policy yet: the phone text field may still
+        // own a live/stale InputConnection during onPause.
+        if (closing || isFinishing) {
+            beginNativeHandoffIfNeeded()
+        } else {
+            injector.pauseRelayImeSession(relayImeSession)
+        }
         super.onPause()
-        android.util.Log.w("DIAG-RELAY", "onPause")
-        injector.setRelayImeMode(false)
+    }
+
+    override fun finish() {
+        // finish() is the earliest common point for X, Back, and Send. Cleaning
+        // here cancels a still-pending local IME show before the window teardown
+        // begins; onPause is an idempotent fallback for system-driven finishes.
+        closing = true
+        beginNativeHandoffIfNeeded()
+        cleanupOwnedPhoneIme("finish")
+        super.finish()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun cleanupOwnedPhoneIme(reason: String) {
+        // The Activity's initial-tab flag is not enough here: the user can open
+        // Custom and switch to Text Box before closing. Cleanup is safe even if
+        // no phone IME was used because it only targets this dying window.
+        if (ownedPhoneImeCleanedUp) return
+        ownedPhoneImeCleanedUp = true
+        val decor = window.decorView
+        val insets = androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+        val visible = insets?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+        val bottom = insets
+            ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime())
+            ?.bottom ?: 0
+
+        // Remove the editor focus first so a queued Compose show() no longer has
+        // a valid target, then ask both modern and legacy controllers to hide.
+        currentFocus?.clearFocus()
+        decor.clearFocus()
+        window.setSoftInputMode(
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+        )
+        androidx.core.view.WindowInsetsControllerCompat(window, decor)
+            .hide(androidx.core.view.WindowInsetsCompat.Type.ime())
+        val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as?
+            android.view.inputmethod.InputMethodManager
+        val legacyHide = runCatching {
+            imm?.hideSoftInputFromWindow(decor.windowToken, 0) ?: false
+        }.getOrDefault(false)
+        // The closing Activity must not become an editor/control target again
+        // during its exit transition. The log showed HoneyBoard starting one
+        // final input session for PortalPad after focus had already been cleared.
+        window.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+        )
+        android.util.Log.i(
+            "DIAG-RELAY",
+            "text box phone IME cleanup reason=$reason visible=$visible " +
+                "bottom=$bottom legacyHide=$legacyHide",
+        )
+    }
+
+    private fun beginNativeHandoffIfNeeded(): Long {
+        if (nativeHandoffToken == 0L) {
+            nativeHandoffToken = injector.beginRelayImeTeardown(
+                session = relayImeSession,
+                restoreExternal = restoreExternalRouteOnClose,
+            )
+        }
+        return nativeHandoffToken
+    }
+
+    private fun completeNativeHandoffAfterWindowDetach(handoffToken: Long) {
+        if (handoffToken == 0L || handoffCompletionScheduled) return
+        handoffCompletionScheduled = true
+        val decor = window.decorView
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        var completed = false
+        lateinit var listener: android.view.View.OnAttachStateChangeListener
+        fun complete(forced: Boolean) {
+            if (completed) return
+            completed = true
+            runCatching { decor.removeOnAttachStateChangeListener(listener) }
+            android.util.Log.i(
+                "DIAG-RELAY",
+                "relay window detached handoff=$handoffToken forced=$forced",
+            )
+            injector.markRelayWindowDetached(handoffToken)
+        }
+        listener = object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) = Unit
+            override fun onViewDetachedFromWindow(v: android.view.View) = complete(forced = false)
+        }
+        if (decor.isAttachedToWindow) {
+            decor.addOnAttachStateChangeListener(listener)
+        } else {
+            complete(forced = false)
+            return
+        }
+        // Defensive lifecycle fallback. Normal completion is the exact detach
+        // callback a few milliseconds after onDestroy; this only prevents an
+        // OEM callback omission from stranding the user's selected route.
+        handler.postDelayed({ complete(forced = true) }, 1200L)
     }
 
     override fun onDestroy() {
-        android.util.Log.w("DIAG-RELAY", "onDestroy")
+        closing = true
+        android.util.Log.w("DIAG-RELAY", "onDestroy startOnAndroid=$launchedOnAndroidTab")
         // Relay is closing (back button or the X). Re-enable the auto-open poller
         // so the next field tap can open it again.
         app.relayOpen = false
         app.relayClosedAt = android.os.SystemClock.elapsedRealtime()
+        // Register before super so the exact View detachment cannot race past
+        // us. Route restoration is coordinated with Trackpad's phone-host clear;
+        // no focus, click, show, or field replay is performed here.
+        val handoffToken = beginNativeHandoffIfNeeded()
+        completeNativeHandoffAfterWindowDetach(handoffToken)
         super.onDestroy()
     }
 }
@@ -193,6 +414,10 @@ private fun RelayScreen(
     initialText: String = "",
     initialSelStart: Int = -1,
     initialSelEnd: Int = -1,
+    startOnAndroid: Boolean = false,
+    temporaryRelay: Boolean = false,
+    canReclaimTextBoxFocus: () -> Boolean,
+    onBeginClose: () -> Unit,
     onClose: () -> Unit,
 ) {
     // Seed with the tapped field's existing text (prefill). Cursor at end → append
@@ -210,70 +435,68 @@ private fun RelayScreen(
         mutableStateOf(TextFieldValue(initialText, selection = sel))
     }
     val focusRequester = remember { FocusRequester() }
-    var reassertFocus by remember { mutableStateOf(false) }
-    // Bumped after every forwarded keystroke to drive the proactive reassert below.
-    var keystrokeNonce by remember { mutableIntStateOf(0) }
     @OptIn(ExperimentalComposeUiApi::class)
     val keyboardController = LocalSoftwareKeyboardController.current
-    // Live IME-visibility probe target for the recovery reclaims: reclaim only
-    // when the keyboard is genuinely DOWN. reclaimIme's clearFocus toggle
-    // itself hides+reshows the keyboard (kb tests: our own client
-    // HIDE_SOFT_INPUT_BY_INSETS_API blinks), so running it while the keyboard
-    // is up trades nothing for a visible flicker.
-    val hostView = androidx.compose.ui.platform.LocalView.current
-    // The relay's own taskId — fed to the focusTask binder so the shell side
-    // needs NO task enumeration (the silent failure point of
-    // refocusTopTaskOnDisplay on this ROM).
-    val relayTaskId = remember {
-        runCatching { (hostView.context as? android.app.Activity)?.taskId ?: -1 }.getOrDefault(-1)
-    }
-    // Screen point near the relay field's right end — target for the
-    // tap-fallback focus grab (focus-follows-touch: the same bedrock
-    // mechanism that steals focus TO the external display works in reverse).
-    var fieldTapPoint by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     val focusManager = LocalFocusManager.current
     val relayScope = rememberCoroutineScope()
-    // Stamped whenever the Android path writes the TARGET field via
-    // accessibility (SET_TEXT / SET_SELECTION). Those writes migrate the IME
-    // target to the external field, whose display policy is HIDE — so the
-    // system drops the PHONE keyboard ~1s later (androidkeyboard.txt:
-    // hideSoftInput reason=HIDE_DISPLAY_IME_POLICY_HIDE right after a
-    // backspace-into-prefill). The re-claim below wins it back.
-    var lastA11yPushAt by remember { mutableLongStateOf(0L) }
-    // Re-claim the IME for the RELAY: a plain show() is IGNORED while the
-    // system still counts the external field as the input target, and a plain
-    // requestFocus() is a NO-OP because the Compose field never lost focus.
-    // The clear→refocus TOGGLE restarts the input session, which re-registers
-    // this window as the IME target; then show() lands.
-    // IME re-claim — GUARDED against self-triggering. The focus toggle + show
-    // themselves fire inset/visibility changes, so ANY approach that re-claims
-    // in RESPONSE to a visibility change oscillates (field: SHOW_SOFT_INPUT_BY_
-    // INSETS_API firing dozens of times/sec, keyboard flickering, random keys
-    // dropping it — an oscillator I built with the old storm-watcher). This
-    // version is one-shot per call and marks a self-window so its OWN insets
-    // storms can't feed anything back.
-    var reclaimingUntil by remember { mutableLongStateOf(0L) }
-    val reclaimIme: () -> Unit = {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now >= reclaimingUntil) {
-            reclaimingUntil = now + 1200
+    val relayView = LocalView.current
+
+    // Input mode. Custom = our own on-screen keyboard (drives the field via
+    // accessibility SET_TEXT/SET_SELECTION — reliable backspace + caret, no system
+    // IME to fight). Android = the phone's keyboard typing into a local box that
+    // is flushed to the external field on a typing pause (NOT keystroke
+    // forwarding — that path is dead; see FORWARD_LIVE_KEYSTROKES).
+    // Landing keyboard comes from the Settings choice (resolved synchronously in
+    // onCreate — see the note there), and changing it here writes it back, so the
+    // setting always describes what you actually get, from either direction.
+    var customKeyboard by remember { mutableStateOf(!startOnAndroid) }
+    val textBoxActive = rememberUpdatedState(!customKeyboard)
+    var reclaimTextBoxFocusOnReturn by remember { mutableStateOf(false) }
+    var relayClosing by remember { mutableStateOf(false) }
+    // Bumped by the top-bar send icon. Each tab owns what "send" means for it
+    // (the Android tab must flush its pending text FIRST or ENTER would submit
+    // the external field's stale contents), so the icon just raises the request
+    // and the active tab fulfils it.
+    var sendNonce by remember { mutableStateOf(0) }
+
+    // Close in two stages. The log showed HoneyBoard being re-shown on display
+    // 0 after onDestroy and binding back to KeyboardRelayActivity's already-dead
+    // InputConnection. Removing the Compose editor first makes Android finish
+    // that connection while the window is still alive. Only after a frame and
+    // a short IME-detach grace period do we finish the Activity. This is purely
+    // local teardown: it never focuses, taps, retries, or shows an IME.
+    val requestClose: () -> Unit = {
+        if (!relayClosing) {
+            val hadTextBoxEditor = !customKeyboard
+            relayClosing = true
+            reclaimTextBoxFocusOnReturn = false
+            android.util.Log.i(
+                "DIAG-RELAY",
+                "staged close begin textBoxEditor=$hadTextBoxEditor",
+            )
+            runCatching { keyboardController?.hide() }
+            runCatching { focusManager.clearFocus(force = true) }
+            runCatching { relayView.clearFocus() }
+            onBeginClose()
             relayScope.launch {
-                android.util.Log.i("PortalPadRelay", "reclaimIme: focus toggle + show")
-                runCatching { focusManager.clearFocus(force = true) }
-                kotlinx.coroutines.delay(60)
-                runCatching { focusRequester.requestFocus() }
-                kotlinx.coroutines.delay(30)
-                runCatching { keyboardController?.show() }
+                // relayClosing removes the editor branch on this frame. Its
+                // DisposableEffect flushes pending text before disposal.
+                androidx.compose.runtime.withFrameNanos { }
+                kotlinx.coroutines.delay(if (hadTextBoxEditor) 350L else 40L)
+                android.util.Log.i(
+                    "DIAG-RELAY",
+                    "staged close editor detached; committing activity finish",
+                )
+                onClose()
             }
         }
     }
 
-    // Input mode. Custom = our own on-screen keyboard (drives the field via
-    // accessibility SET_TEXT/SET_SELECTION — reliable backspace + caret, no system
-    // IME to fight). Android = the system keyboard via keystroke forwarding (great
-    // typing, autocorrect/swipe/emoji, but backspace-on-prefilled is limited).
-    // Defaults to custom since reliable editing is the point of this page.
-    var customKeyboard by remember { mutableStateOf(true) }
+    // ComponentActivity's default Back would call finish() immediately and
+    // bypass the editor-detach stage. Consume Back here and use the same path
+    // as X, Send, suggestion pick, and mode changes. A second Back during the
+    // short grace period is intentionally consumed rather than cutting it off.
+    androidx.activity.compose.BackHandler { requestClose() }
 
     // Re-open the phone keyboard whenever the user TAPS the box. The box keeps
     // focus the whole time the relay is up (we requested it on open and the
@@ -283,53 +506,24 @@ private fun RelayScreen(
     // keyboard back up on every tap without consuming the touch (so cursor
     // placement still works). Typing then forwards to the external display as usual.
     val interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    LaunchedEffect(interactionSource) {
+    LaunchedEffect(interactionSource, customKeyboard, relayClosing) {
+        if (customKeyboard || relayClosing) return@LaunchedEffect
         interactionSource.interactions.collect { interaction ->
-            if (interaction is androidx.compose.foundation.interaction.PressInteraction.Release) {
-                // Full re-claim, not a plain focus+show: after an a11y write
-                // stole the IME target, focus was never lost here, so the old
-                // requestFocus was a no-op and show() was ignored (field:
-                // "tapping the text field does not bring the keyboard back").
-                reclaimIme()
+            if (!relayClosing &&
+                interaction is androidx.compose.foundation.interaction.PressInteraction.Release
+            ) {
+                // This is a real, local user tap. Ask once for this field's
+                // keyboard; do not clear focus, inject a tap, or schedule a
+                // retry. Those recovery actions competed with Samsung's own
+                // IME negotiation and produced a show/cancel loop.
+                android.util.Log.i("PortalPadRelay", "manual field tap -> focus + show")
+                runCatching { focusRequester.requestFocus() }
+                runCatching { keyboardController?.show() }
             }
         }
     }
 
-    // PROACTIVE per-key reassert. The reactive onFocusChanged path (below) only
-    // fires after focus is already lost, which loses the race against a web input's
-    // IME re-request. Here we fire immediately after each keystroke and again a
-    // beat later, grabbing display-0 focus + re-showing the keyboard inside the
-    // ~70ms window between the key targeting the VD and Samsung's HIDE cascade —
-    // so the phone keyboard never goes down. Keyed on the nonce so it re-runs per
-    // key; rapid keys cancel the prior run, which is fine (the latest key wins).
-    LaunchedEffect(keystrokeNonce) {
-        if (keystrokeNonce > 0) {
-            kotlinx.coroutines.delay(20)
-            runCatching { focusRequester.requestFocus() }
-            runCatching { keyboardController?.show() }
-            kotlinx.coroutines.delay(45)
-            runCatching { focusRequester.requestFocus() }
-            runCatching { keyboardController?.show() }
-        }
-    }
-
-    // When the field reports it lost focus (external IME stealing it), re-grab
-    // focus AND explicitly re-show the soft keyboard so typing isn't interrupted.
-    // Re-requesting field focus alone recovers simple native fields (Chrome's
-    // address bar), but a web input that pops suggestions (google.com search box)
-    // collapses the phone keyboard harder — the field regains focus but the IME
-    // stays down — so we force it back up too. Guarded by the flag so this only
-    // runs on an actual loss, not every recomposition.
-    LaunchedEffect(reassertFocus) {
-        if (reassertFocus) {
-            kotlinx.coroutines.delay(50)
-            runCatching { focusRequester.requestFocus() }
-            runCatching { keyboardController?.show() }
-            reassertFocus = false
-        }
-    }
-
-    LaunchedEffect(Unit) {
+    LaunchedEffect(customKeyboard, relayClosing) {
         // Pop the keyboard so the user can start typing. Wait a beat so the
         // text field node is actually attached/positioned before requesting
         // focus — requesting too early throws "FocusRequester is not
@@ -337,10 +531,72 @@ private fun RelayScreen(
         // exception is FATAL and takes the whole PortalPad process down (which
         // is what made tapping Search drop the user back to the launcher).
         // The runCatching guarantees it can never crash the process again.
-        kotlinx.coroutines.delay(120)
-        runCatching { focusRequester.requestFocus() }
+        if (!customKeyboard && !relayClosing) {
+            kotlinx.coroutines.delay(120)
+            if (!relayClosing) {
+                runCatching { focusRequester.requestFocus() }
+                runCatching { keyboardController?.show() }
+            }
+        }
         // Start from a clean query each time the relay opens.
         injector.setSearchQuery("")
+    }
+
+    // The external display can briefly become Android's focused display while
+    // this page remains visible. On Samsung that drops the local TextField's
+    // InputConnection; when the phone returns to Relay, HoneyBoard can be left
+    // attached to the activity's non-editor window (inputType=0), so keys reach
+    // neither this box nor the external field. Reclaim the actual TextField once
+    // per real window-focus return. This is local-only and intentionally has no
+    // retry loop, external focus action, or injected input.
+    DisposableEffect(relayView) {
+        val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (!hasFocus) {
+                if (!relayClosing && textBoxActive.value && canReclaimTextBoxFocus()) {
+                    reclaimTextBoxFocusOnReturn = true
+                }
+            } else if (
+                !relayClosing &&
+                reclaimTextBoxFocusOnReturn &&
+                textBoxActive.value &&
+                canReclaimTextBoxFocus()
+            ) {
+                reclaimTextBoxFocusOnReturn = false
+                relayScope.launch {
+                    kotlinx.coroutines.delay(80)
+                    if (
+                        !relayClosing &&
+                        textBoxActive.value &&
+                        relayView.hasWindowFocus() &&
+                        canReclaimTextBoxFocus()
+                    ) {
+                        android.util.Log.i("PortalPadRelay", "text box reclaim after window-focus return")
+                        // Restore the editor as the focused local view, but do
+                        // not force-show the IME. Samsung treats a show during a
+                        // returning window-focus transition as a new request and
+                        // may restart or cancel the active input connection.
+                        runCatching { focusRequester.requestFocus() }
+                    } else {
+                        android.util.Log.i(
+                            "PortalPadRelay",
+                            "text box reclaim cancelled: relay closing or focus unavailable",
+                        )
+                    }
+                }
+            } else if (reclaimTextBoxFocusOnReturn && textBoxActive.value) {
+                reclaimTextBoxFocusOnReturn = false
+                android.util.Log.i(
+                    "PortalPadRelay",
+                    "text box reclaim cancelled: relay is closing",
+                )
+            }
+        }
+        relayView.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        onDispose {
+            if (relayView.viewTreeObserver.isAlive) {
+                relayView.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
+            }
+        }
     }
 
     Scaffold(
@@ -348,13 +604,17 @@ private fun RelayScreen(
             TopAppBar(
                 title = { Text("Type to external display", color = AbOnSurface) },
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = requestClose) {
                         Icon(Icons.Default.Close, contentDescription = "Close", tint = AbOnSurface)
                     }
                 },
                 actions = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Done", tint = AbAccent)
+                    // Sends what you typed, then closes. It was previously wired to
+                    // onClose — the same handler as the X on the left — so the page
+                    // had two buttons doing one thing, one of them drawn as a paper
+                    // plane that never sent anything.
+                    IconButton(onClick = { sendNonce++ }) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = AbAccent)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AbBackground),
@@ -372,18 +632,24 @@ private fun RelayScreen(
       // down while it was open). Guarded so it doesn't fire on first composition.
       var popupWasOpen by remember { mutableStateOf(false) }
       LaunchedEffect(showSuggestions) {
-          if (popupWasOpen && !showSuggestions) {
+          if (!relayClosing && popupWasOpen && !showSuggestions) {
               kotlinx.coroutines.delay(60)
-              runCatching { focusRequester.requestFocus() }
+              if (!relayClosing) runCatching { focusRequester.requestFocus() }
           }
           popupWasOpen = showSuggestions
       }
       Box(Modifier.fillMaxSize().padding(padding)) {
         Column(
             Modifier
-                .padding(16.dp)
+                // Tighter top than sides (SH): the 16dp all-round left a big gap
+                // under the title and between every section. Sides stay 16; the
+                // vertical rhythm drops to 8 so the header, picker, and keyboard
+                // pack close and the freed height flows into the weight(1f)
+                // keyboard below. Covers both the PortalPad and Android
+                // with-text-box relays (one RelayScreen).
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp)
                 .fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Same disconnect banner as the trackpad interface — the relay
             // covers TrackpadActivity, so its banner fires unseen underneath.
@@ -393,11 +659,9 @@ private fun RelayScreen(
             // does NOT auto-finish: the draft text survives the grace window.
             val physId by com.portalpad.app.PortalPadApp.instance
                 .physicalExternalDisplayId.collectAsState()
-            val bannerActivity = androidx.compose.ui.platform.LocalContext.current
-                as? android.app.Activity
             com.portalpad.app.ui.common.DisconnectBanner(
                 externalDisplayId = physId,
-                onReturnNow = { bannerActivity?.finish() },
+                onReturnNow = requestClose,
             )
             RelayDependencyChip(customKeyboard)
 
@@ -498,55 +762,108 @@ private fun RelayScreen(
             // and cancels quickly"). The snapshot keeps the popup stable; the live
             // list only controls the trigger row's visibility.
 
-            Surface(
+            // The info box yields to typing (SH, 2026-07-23): once there is ANY
+            // text in the buffer the explainer has done its job, and the space it
+            // frees is what keeps the text field full-size when the suggestions
+            // row appears - the field was shrinking "way too much" (screenshots).
+            // Gated on buffer-non-empty rather than suggestions-non-empty on
+            // purpose: suggestions come and go BETWEEN words mid-typing, and a
+            // box popping in and out with them would bounce the whole layout.
+            // The buffer source follows the active tab, same as the suggestion
+            // poll above.
+            val liveQuery by injector.searchQuery.collectAsState()
+            val typingNow = if (customKeyboard) liveQuery.isNotEmpty()
+                else fieldValue.text.isNotEmpty()
+            if (!typingNow) Surface(
                 color = AbSurface,
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Text(
-                        "Keystrokes appear on the external display as you type.",
+                        if (customKeyboard) {
+                            "Keystrokes appear on the external display as you type."
+                        } else {
+                            "Typed text is sent to the external display when you pause."
+                        },
                         color = AbAccent, style = MaterialTheme.typography.bodyMedium,
                     )
-                    Text(
-                        text = androidx.compose.ui.text.buildAnnotatedString {
-                            pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold))
-                            append("Note: ")
-                            pop()
-                            append(
-                                "Custom keyboard types live to the external display and " +
-                                    "handles editing (backspace, cursor, selection) better. " +
-                                    "Android keyboard syncs after you stop typing. Switch to " +
-                                    "it for autocorrect, swipe typing, and other features the " +
-                                    "custom keyboard doesn't have.",
-                            )
+                    // Describes ONLY the mode you're in, using the same words
+                    // Settings uses for it.
+                    com.portalpad.app.ui.common.KeyboardModeNotes(
+                        if (customKeyboard) {
+                            com.portalpad.app.ui.common.KeyboardMode.CUSTOM
+                        } else {
+                            com.portalpad.app.ui.common.KeyboardMode.TEXT_BOX
                         },
-                        color = AbDanger,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(top = 8.dp),
+                        // The band already carries the reliability point; the page
+                        // is single-family, so the comparison line is redundant.
+                        showReliability = false,
+                        // And the description explains how a field tap gets you
+                        // HERE - noise to someone already on the page (SH).
+                        showDescription = false,
                     )
                 }
             }
 
-            // Keyboard-source toggle. Custom (reliable editing) vs Android (familiar
-            // typing). Two segments; the selected one is filled.
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AbSurface)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                KbModeSegment(
-                    label = "Custom keyboard",
-                    selected = customKeyboard,
-                    onClick = { injector.buzz(); customKeyboard = true },
-                )
-                KbModeSegment(
-                    label = "Android keyboard",
-                    selected = !customKeyboard,
-                    onClick = { injector.buzz(); customKeyboard = false },
+            // PICKER REINSTATED (SH, 2026-07-23) - PortalPad family only, and the
+            // old removal's objection is answered rather than ignored: a picker was
+            // removed here because switching to a page-less mode closed the page
+            // you stood on and stranded you. Now a pick that leaves this page also
+            // RAISES the replacement keyboard in the same gesture, so the switch
+            // reads as the keyboard transforming, not as being dumped. Persisted
+            // like the Settings picker (this is a real preference change).
+            // Hidden on a temporary relay, which must never rewrite the stored
+            // preference that opened it.
+            // Known limitation, accepted: text already typed lives in the external
+            // field, but the floating keyboard starts with an empty buffer, so its
+            // backspace does not know that text until Build 2's field-tap seeding.
+            if (!temporaryRelay) {
+                // No wrapping spacers: the column's spacedBy(8) already gives the
+                // picker its gap on both sides. (Earlier explicit spacers here just
+                // stacked ON TOP of spacedBy and were the real cause of the big
+                // picker gaps - SH screenshot.)
+                com.portalpad.app.ui.common.KeyboardModeDropdown(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    // Attached-down on BOTH tabs (SH revised). The height cap
+                    // ALONE lost on the Android tab: the IME-halved window was so
+                    // short even 260dp didn't fit below the picker and the menu
+                    // still flipped upward (SH verify). pinMenuBelowAnchor renders
+                    // a custom popup that physically cannot flip (and hides the
+                    // system keyboard on open); the cap becomes its scroll limit.
+                    menuMaxHeight = 260.dp,
+                    pinMenuBelowAnchor = true,
+                    availableModes = listOf(
+                        com.portalpad.app.ui.common.KeyboardMode.FLOATING,
+                        com.portalpad.app.ui.common.KeyboardMode.CUSTOM,
+                        com.portalpad.app.ui.common.KeyboardMode.ON_DISPLAY,
+                    ),
+                    onPicked = { picked ->
+                        when (picked) {
+                            com.portalpad.app.ui.common.KeyboardMode.FLOATING -> {
+                                com.portalpad.app.presentation.FloatingKeyboardOverlay
+                                    .show(com.portalpad.app.PortalPadApp.instance)
+                                requestClose()
+                            }
+                            com.portalpad.app.ui.common.KeyboardMode.ON_DISPLAY -> {
+                                val papp = com.portalpad.app.PortalPadApp.instance
+                                val disp = papp.virtualDisplayId ?: papp.externalDisplayId.value
+                                if (disp == null) {
+                                    // Pref is written (same as picking it in Settings
+                                    // with no display); stay here so typing continues.
+                                    android.widget.Toast.makeText(
+                                        papp, "Connect the external display first",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    com.portalpad.app.presentation.ExternalKeyboardProbe
+                                        .show(papp, disp)
+                                    requestClose()
+                                }
+                            }
+                            // CUSTOM = this page; nothing to do.
+                        }
+                    },
                 )
             }
 
@@ -556,6 +873,7 @@ private fun RelayScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .padding(vertical = 4.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable {
                             // Snapshot NOW — this very tap dismisses Chrome's real
@@ -583,15 +901,37 @@ private fun RelayScreen(
             // dies → poll drains). It hides the trigger row above, but the open
             // popup keeps its snapshot; only the scrim tap or a pick closes it.
 
-            if (customKeyboard) {
+            if (relayClosing) {
+                // Removing both editor branches for at least one frame is the
+                // critical part of the staged shutdown: Compose disposes the
+                // Text Box InputConnection before Activity destruction.
+                Spacer(Modifier.weight(1f).fillMaxWidth())
+            } else if (customKeyboard) {
+                // Top-bar send, custom tab: this keyboard types live, so the
+                // external field already holds the text — nothing to flush.
+                LaunchedEffect(sendNonce) {
+                    if (sendNonce > 0) {
+                        injector.submitSearch()
+                        injector.pressKey(KeyEvent.KEYCODE_ENTER)
+                        requestClose()
+                    }
+                }
                 // Size the keyboard to the space left below the toggle so it fits
                 // without scrolling on any screen. Keys and the mirror field shrink on
                 // short screens and cap out on tall ones (where the bottom-anchored
                 // arrangement leaves empty space above — thumbs stay low either way).
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                    val avail = maxHeight
-                    val mirrorH = (avail * 0.22f).coerceIn(80.dp, 124.dp)
-                    val keyH = ((avail - mirrorH - 166.dp) / 5).coerceIn(32.dp, 50.dp)
+                    // Keys derive from the SCREEN height, not the remaining space:
+                    // maxHeight shrinks when the suggestions row appears, and the
+                    // first elastic build sized keys from it - so keys still dipped
+                    // slightly with suggestions up (SH). Screen height is constant,
+                    // so keys are now truly fixed; only the mirror breathes. The
+                    // /16 fraction lands at the 50dp cap on any normal phone and
+                    // only bites on very short screens.
+                    val keyH = (
+                        androidx.compose.ui.platform.LocalConfiguration.current
+                            .screenHeightDp.dp / 16
+                        ).coerceIn(36.dp, 50.dp)
                     CompositionLocalProvider(LocalKbKeyHeight provides keyH) {
                         Column(Modifier.fillMaxSize()) {
                             // fieldValue is the SINGLE cross-tab truth: the
@@ -611,7 +951,6 @@ private fun RelayScreen(
                                 initialAnchor = if (fieldValue.selection.min != fieldValue.selection.max) {
                                     fieldValue.selection.min.coerceIn(0, fieldValue.text.length)
                                 } else -1,
-                                mirrorHeight = mirrorH,
                             ) { t, c ->
                                 fieldValue = TextFieldValue(t, selection = TextRange(c))
                             }
@@ -633,28 +972,12 @@ private fun RelayScreen(
             var pendingSyncText by remember { mutableStateOf<String?>(null) }
             var pendingSyncCaret by remember { mutableIntStateOf(0) }
             var syncJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-            // Post-flush reclaim chain, tracked SEPARATELY from syncJob so the
-            // next keystroke's syncJob?.cancel() can't kill a pending reclaim
-            // (kb test: the 17:31:24.365 policy-hide was never followed by any
-            // reclaim or onShown — the chain died with a cancelled syncJob and
-            // the keyboard stayed down for the rest of the capture). Only a
-            // NEWER flush replaces it.
-            var recoveryJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
             // Uptime of the last flush attempt (diagnostic stamp).
             var lastFlushAt by remember { mutableLongStateOf(0L) }
             // Uptime of the last TEXT edit — distinguishes typing-residue
             // caret moves (suppressed: no write, no migration) from deliberate
             // caret repositioning (synced).
             var lastTextEditAt by remember { mutableLongStateOf(0L) }
-            // Fallback-tap echo guard: while armed, a selection-only change in
-            // onValueChange is the recovery tap's OWN caret jump — restore the
-            // saved caret and schedule nothing. Breaks the tap→caret-jump→
-            // fresh-flush→fresh-war→tap oscillation (23:11 capture: caret
-            // bouncing 4↔17 every ~1.3s for 8+ seconds).
-            var suppressTapEchoUntil by remember { mutableLongStateOf(0L) }
-            var tapSavedSelection by remember {
-                mutableStateOf<androidx.compose.ui.text.TextRange?>(null)
-            }
             // Pause threshold before the external write fires (Settings →
             // keyboard section). Shorter = snappier external sync; longer =
             // fewer mid-thought flushes = fewer chances to drop a keystroke.
@@ -668,82 +991,6 @@ private fun RelayScreen(
             // deletions go out as DEL keystrokes (no a11y write, no IME hide).
             var lastSyncedCaret by remember {
                 mutableIntStateOf(fieldValue.selection.end.coerceIn(0, fieldValue.text.length))
-            }
-            // Under the FALLBACK IME policy the failure mode CHANGED (full log
-            // 2026-07-17 19:03:11.132): each a11y write migrates display focus
-            // 0→VD and the keyboard — which now STAYS VISIBLE — silently
-            // re-binds to Chrome's field as a legitimate FALLBACK client.
-            // requestFocus() is then a no-op (Compose focus never left) and
-            // show() is a no-op (already shown), so nothing ever rebinds the
-            // relay: typing dies after 1-2 keys with zero hides. The reliable
-            // LOCAL tell is the relay window losing WINDOW focus; the reliable
-            // fix is pulling display-0 focus back via the privileged
-            // refocusTopTaskOnDisplay binder (the relay is d0's top task).
-            val regrabWindowFocusIfLost: () -> Boolean = regrab@{
-                val lost = runCatching { !hostView.hasWindowFocus() }.getOrDefault(false)
-                if (!lost) return@regrab false
-                // Direct grab by OUR OWN taskId — no shell-side task
-                // enumeration (that path failed silently every time), and no
-                // shift-key trick (it landed on d=-1 = the focused external
-                // display; see ShellUserService.setDisplayId). focusTask logs
-                // every method attempt server-side, so the capture will name
-                // the spelling this ROM honors.
-                val ok = runCatching {
-                    PortalPadApp.instance.activeBoundBackend?.focusTask(relayTaskId) == true
-                }.getOrDefault(false)
-                android.util.Log.i(
-                    "PortalPadRelay",
-                    "postWrite: window focus LOST → focusTask($relayTaskId) ok=$ok",
-                )
-                true
-            }
-            // One recovery for BOTH write paths (text and selection-only —
-            // each migrates focus identically). Fast focus+show for the cheap
-            // cases, then the window-focus check once the migration has
-            // actually landed.
-            val postWriteRecover: () -> Unit = {
-                relayScope.launch {
-                    // First regrab at +40ms — the migration lands ~25ms after
-                    // the write; every ms shaved here is a ms less of the
-                    // window where a resuming keystroke would die.
-                    kotlinx.coroutines.delay(40)
-                    regrabWindowFocusIfLost()
-                    runCatching { focusRequester.requestFocus() }
-                    runCatching { keyboardController?.show() }
-                    // ESCALATE STRAIGHT TO THE TAP: repeated focusTask rounds
-                    // never succeed where the first failed (23:11 capture:
-                    // ok=true three times per episode, focus still lost until
-                    // the tap every time) — the old second round was ~340ms of
-                    // pure dead time in the vulnerable window.
-                    // Focus-follows-touch is bedrock: a pointer down on the
-                    // external display is exactly what steals focus away, so a
-                    // pointer down here pulls it home.
-                    kotlinx.coroutines.delay(180)
-                    val stillLost = runCatching { !hostView.hasWindowFocus() }.getOrDefault(false)
-                    val tapAt = fieldTapPoint
-                    if (stillLost && tapAt != null) {
-                        // CARET-SAFE: the tap lands a caret at the field's
-                        // right end; save the real caret, arm the echo guard so
-                        // the jump can't schedule a flush, tap, then restore.
-                        tapSavedSelection = fieldValue.selection
-                        suppressTapEchoUntil =
-                            android.os.SystemClock.uptimeMillis() + 900L
-                        runCatching {
-                            PortalPadApp.instance.activeBoundBackend
-                                ?.tap(0, tapAt.first, tapAt.second)
-                        }
-                        android.util.Log.i(
-                            "PortalPadRelay",
-                            "postWrite: STILL lost → caret-safe tap fallback (${tapAt.first.toInt()},${tapAt.second.toInt()})",
-                        )
-                        kotlinx.coroutines.delay(150)
-                        tapSavedSelection?.let { saved ->
-                            fieldValue = fieldValue.copy(selection = saved)
-                        }
-                    }
-                    runCatching { focusRequester.requestFocus() }
-                    runCatching { keyboardController?.show() }
-                }
             }
             val flushSync: () -> Unit = flush@{
                 syncJob?.cancel()
@@ -766,37 +1013,21 @@ private fun RelayScreen(
                     // Deliberate selection-only move: sync it. The
                     // SET_SELECTION still migrates focus/IME target (the
                     // 17:31:16.056 migration was a bare
-                    // performAccessibilityAction), so it needs the same fast
-                    // focus+show recovery.
+                    // performAccessibilityAction). Do not try to reclaim the
+                    // IME here: recovery taps and focus toggles made Samsung's
+                    // IME show/cancel continuously.
                     runCatching { svc?.setFieldSelection(caret, caret) }
                     lastSyncedCaret = caret
-                    lastA11yPushAt = android.os.SystemClock.uptimeMillis()
-                    postWriteRecover()
                     return@flush
                 }
                 val ok = runCatching { svc?.setFieldText(t) == true }.getOrDefault(false)
                 if (ok) {
                     runCatching { svc?.setFieldSelection(caret, caret) }
                     lastSyncedCaret = caret
-                    lastA11yPushAt = android.os.SystemClock.uptimeMillis()
-                    // ACTION_SET_TEXT on the EXTERNAL field makes the system
-                    // briefly treat CHROME's node as the active editor, so the
-                    // relay window is left "focused without an editor" and the
-                    // IME hides it (android1.txt: HIDE_SAME_WINDOW_FOCUSED_
-                    // WITHOUT_EDITOR, relay hasFocusedEditor=false while
-                    // Chrome's node held the editor role). Re-request focus on
-                    // OUR field so the editor role returns to the relay — the
-                    // real cause of the "type one letter then stuck" hide,
-                    // which no keyboard re-SHOW could fix because the system
-                    // correctly saw no editor.
-                    // ALSO (kb test 2026-07-17 17:31:16.056→.082): the a11y
-                    // write migrates window focus to Chrome on the external
-                    // display (policy HIDE), landing a HIDE_DISPLAY_IME_
-                    // POLICY_HIDE ~25ms out. Re-SHOW here, fast, instead of
-                    // waiting for the +1300ms reclaim (which left the keyboard
-                    // down for seconds). Time-based, bounded, no visibility
-                    // feedback — cannot oscillate.
-                    postWriteRecover()
+                    // The external write may change Android's input target.
+                    // Leave the following IME decision to the system until the
+                    // user taps the relay field again; repeated focus/tap/show
+                    // recovery here was the source of the keyboard flicker.
                 } else {
                     // No a11y target (poller-opened relay): legacy keystrokes,
                     // diffed against what the external field ACTUALLY holds.
@@ -809,7 +1040,27 @@ private fun RelayScreen(
             }
             // Leaving the tab (switch or relay close) flushes any pending push
             // so the external field can't be left stale.
-            DisposableEffect(Unit) { onDispose { runCatching { flushSync() } } }
+            DisposableEffect(Unit) {
+                onDispose {
+                    val hadPendingText = pendingSyncText != null
+                    val flushOk = runCatching { flushSync() }.isSuccess
+                    android.util.Log.i(
+                        "DIAG-RELAY",
+                        "text box editor disposed closing=$relayClosing " +
+                            "pendingText=$hadPendingText flushOk=$flushOk",
+                    )
+                }
+            }
+            // Top-bar send, Android tab: the pending debounced write MUST go out
+            // before ENTER, or the external field submits its stale text.
+            LaunchedEffect(sendNonce) {
+                if (sendNonce > 0) {
+                    runCatching { flushSync() }
+                    injector.submitSearch()
+                    injector.pressKey(KeyEvent.KEYCODE_ENTER)
+                    requestClose()
+                }
+            }
             // EXTERNAL→RELAY caret sync: while on the Android path, the target
             // field's selection changes (published by the a11y back-sync) move
             // this field's caret to match — clicking in the glasses field now
@@ -819,71 +1070,64 @@ private fun RelayScreen(
             LaunchedEffect(Unit) {
                 com.portalpad.app.service.PortalPadAccessibilityService
                     .relayFieldSelection.collect { sel ->
-                        val len = fieldValue.text.length
-                        val a = sel.first.coerceIn(0, len)
-                        val b = sel.second.coerceIn(0, len)
-                        android.util.Log.i("PortalPadRelay",
-                            "DIAG-CARETSYNC apply(android) sel=${sel.first}..${sel.second} → $a..$b (was ${fieldValue.selection.min}..${fieldValue.selection.max}, len=$len)")
-                        lastSyncedCaret = b
-                        if (fieldValue.selection.min != a || fieldValue.selection.max != b) {
-                            fieldValue = fieldValue.copy(
-                                selection = androidx.compose.ui.text.TextRange(a, b),
+                        // A selection notification can be the echo of our own
+                        // debounced write. Replacing the local TextFieldValue
+                        // while Samsung is composing (or during a live typing
+                        // burst) invalidates its composing span and can restart
+                        // the local InputConnection. Keep the local editor in
+                        // charge until the user pauses; a later deliberate
+                        // external tap will publish a fresh selection.
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val composing = fieldValue.composition != null
+                        val typing = now - lastTextEditAt < 1500L
+                        if (composing || typing) {
+                            android.util.Log.i(
+                                "PortalPadRelay",
+                                "DIAG-CARETSYNC skip(android) sel=${sel.first}..${sel.second} composing=$composing typing=$typing",
                             )
+                        } else {
+                            val len = fieldValue.text.length
+                            val a = sel.first.coerceIn(0, len)
+                            val b = sel.second.coerceIn(0, len)
+                            android.util.Log.i("PortalPadRelay",
+                                "DIAG-CARETSYNC apply(android) sel=${sel.first}..${sel.second} → $a..$b (was ${fieldValue.selection.min}..${fieldValue.selection.max}, len=$len)")
+                            lastSyncedCaret = b
+                            if (fieldValue.selection.min != a || fieldValue.selection.max != b) {
+                                fieldValue = fieldValue.copy(
+                                    selection = androidx.compose.ui.text.TextRange(a, b),
+                                )
+                            }
                         }
                     }
             }
+            // FIELD FILLS THE LEFTOVER (SH): the window already ends at the top
+            // of the Android keyboard (adjustResize), so weight(1f) stretches
+            // the field down to the column's 16dp bottom padding - the "bit of
+            // gap" above the keyboard - without measuring the keyboard and
+            // without shrinking the fixed rows above (they measure first; the
+            // field takes only what is left). Previously heightIn(min) only:
+            // freed space (hidden info box) pooled BELOW the field as dead gap.
+            // SCROLLBAR: the field grows to its content inside this scroll
+            // container (min = viewport so the border always fills the area);
+            // overflow scrolls the container, and the thumb - same treatment as
+            // the mini dropdowns - appears only when there is overflow. The
+            // container scrolls rather than the field internally because
+            // OutlinedTextField does not expose its internal scroll state to
+            // draw a thumb from; the cursor still stays visible (text fields
+            // publish the cursor rect to the enclosing scrollable).
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val fieldViewportH = maxHeight
+            val fieldScroll = rememberScrollState()
+            Column(Modifier.fillMaxSize().verticalScroll(fieldScroll)) {
             OutlinedTextField(
-                // DISPLAY-layer sentinel: an empty field renders one zero-width
-                // space, so an IME backspace on "empty" DELETES something and
-                // becomes observable — the only reliable way to give the same
-                // "nothing to delete" double-buzz the custom keyboard has
-                // (IMEs emit no event for a no-op delete). fieldValue itself
-                // stays CLEAN; the sentinel exists only in the view.
-                value = if (fieldValue.text.isEmpty()) {
-                    TextFieldValue("\u200B", selection = TextRange(1))
-                } else fieldValue,
-                onValueChange = { rawValue ->
-                    // Normalize the display-layer sentinel out of BOTH text and
-                    // selection up front, so the rest of the handler only ever
-                    // sees clean state. The old code filtered sentinel from the
-                    // TEXT but left the SELECTION pointing past it — so typing a
-                    // char from the empty-sentinel state placed the caret one
-                    // position late and corrupted every following keystroke
-                    // (field: "google.com" → "gvgggghhh..."). Rebase any
-                    // selection index that sits past a sentinel char.
-                    val sentinelIdx = rawValue.text.indexOf('\u200B')
-                    val newValue = if (sentinelIdx < 0) rawValue else {
-                        val cleaned = rawValue.text.replace("\u200B", "")
-                        fun rebase(i: Int): Int {
-                            // count sentinels at or before position i
-                            var shift = 0
-                            var p = rawValue.text.indexOf('\u200B')
-                            while (p in 0 until i) {
-                                shift++
-                                p = rawValue.text.indexOf('\u200B', p + 1)
-                            }
-                            return (i - shift).coerceIn(0, cleaned.length)
-                        }
-                        TextFieldValue(
-                            cleaned,
-                            selection = TextRange(
-                                rebase(rawValue.selection.start),
-                                rebase(rawValue.selection.end),
-                            ),
-                        )
-                    }
-                    // Empty-backspace on the sentinel: buzz, change nothing
-                    // (recomposition re-supplies the sentinel).
-                    if (fieldValue.text.isEmpty() && newValue.text.isEmpty()) {
-                        if (rawValue.text.isEmpty()) {
-                            injector.buzz()
-                            relayScope.launch {
-                                kotlinx.coroutines.delay(110)
-                                injector.buzz()
-                            }
-                        }
-                        return@OutlinedTextField
-                    }
+                // Keep the editor genuinely empty when it is empty. A former
+                // zero-width sentinel made backspace observable for a haptic
+                // cue, but it changed the text and selection Samsung's IME saw
+                // at the exact empty-field boundary. That caused InputConnection
+                // restart/unbind cycles, after which typed keys reached neither
+                // this field nor the external display.
+                value = fieldValue,
+                onValueChange = { newValue ->
                     // LIVE typing on the ANDROID-keyboard path. Pure ASCII
                     // APPENDS forward as key events (live, cheap, works even
                     // without an a11y target). Everything else — any deletion,
@@ -902,14 +1146,6 @@ private fun RelayScreen(
                     // jump — keep the user's caret, schedule NOTHING (see
                     // suppressTapEchoUntil's declaration for the oscillation
                     // this prevents).
-                    if (newText == oldText &&
-                        android.os.SystemClock.uptimeMillis() < suppressTapEchoUntil
-                    ) {
-                        fieldValue = newValue.copy(
-                            selection = tapSavedSelection ?: newValue.selection,
-                        )
-                        return@OutlinedTextField
-                    }
                     // "Field just cleared" cue: the last observable moment on
                     // the Android path (an IME backspace on an ALREADY-empty
                     // field produces no event we can see — the key listener
@@ -993,52 +1229,27 @@ private fun RelayScreen(
                             syncJob = relayScope.launch {
                                 kotlinx.coroutines.delay(flushWait)
                                 flushSync()
-                                // TWO guarded re-claims, both TIME-based (never
-                                // visibility-triggered — that oscillated). The
-                                // first lands past the initial policy-hide; the
-                                // second past the multi-wave storm tail
-                                // (keyboard.txt: a 3-wave hide burst at burst
-                                // end outlasted a single re-claim — the "hides
-                                // near the end when done backspacing fast").
-                                // The guard in reclaimIme collapses overlap.
-                                // In recoveryJob (NOT here) so the next
-                                // keystroke's syncJob?.cancel() can't kill a
-                                // pending reclaim — see recoveryJob's decl.
-                                recoveryJob?.cancel()
-                                recoveryJob = relayScope.launch {
-                                    kotlinx.coroutines.delay(1300)
-                                    if (regrabWindowFocusIfLost()) kotlinx.coroutines.delay(120)
-                                    if (!imeCurrentlyVisible(hostView)) reclaimIme()
-                                    kotlinx.coroutines.delay(1600)
-                                    if (regrabWindowFocusIfLost()) kotlinx.coroutines.delay(120)
-                                    if (!imeCurrentlyVisible(hostView)) reclaimIme()
-                                }
                             }
                         }
                     }
-                    fieldValue = TextFieldValue(
-                        newText,
+                    // Preserve the IME's composing span. Reconstructing a fresh
+                    // TextFieldValue on every key silently discarded it, which
+                    // makes Samsung restart the local input connection while the
+                    // Android text-box keyboard is in use.
+                    fieldValue = newValue.copy(
                         selection = TextRange(
                             newValue.selection.start.coerceIn(0, newText.length),
                             newValue.selection.end.coerceIn(0, newText.length),
                         ),
                     )
                     injector.setSearchQuery(newText)
-                    keystrokeNonce++
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 200.dp)
-                    .onGloballyPositioned { c ->
-                        runCatching {
-                            val b = c.boundsInWindow()
-                            val loc = IntArray(2).also { hostView.getLocationOnScreen(it) }
-                            fieldTapPoint = Pair(
-                                loc[0] + b.right - 24f,
-                                loc[1] + (b.top + b.bottom) / 2f,
-                            )
-                        }
-                    }
+                    // Min = the scroll container's viewport, so the bordered box
+                    // always fills the visible area and only grows past it when
+                    // the CONTENT overflows (which is what makes the thumb show).
+                    .heightIn(min = fieldViewportH)
                     .focusRequester(focusRequester)
                     // OPPORTUNISTIC empty-backspace cue: fires only on IMEs
                     // that deliver delete as key events (some do, many don't —
@@ -1056,21 +1267,6 @@ private fun RelayScreen(
                             }
                         }
                         false
-                    }
-                    .onFocusChanged { state ->
-                        // The VD/external app can steal IME focus after a couple
-                        // keystrokes, which silently stops typing until the user
-                        // re-taps the field. If we lose focus while the relay is
-                        // up, re-request it on the next frame so typing continues
-                        // uninterrupted. Event-driven (not polling) so it only
-                        // fires on actual focus loss.
-                        // EXCEPTION: while the suggestion popup is open, the field
-                        // SHOULD lose focus to it — reasserting here would blur the
-                        // popup and dismiss it mid-tap (the "list flashes then
-                        // cancels" bug). Stand down until the popup closes.
-                        if (!state.isFocused && !showSuggestions) {
-                            reassertFocus = true
-                        }
                     },
                 placeholder = { Text("Tap here and start typing…", color = AbOnSurfaceMuted) },
                 keyboardOptions = KeyboardOptions.Default.copy(imeAction = ImeAction.None),
@@ -1081,29 +1277,51 @@ private fun RelayScreen(
                     cursorColor = AbPrimaryBright,
                 ),
             )
-
-            // Enter button — useful for forms that need a real Enter keypress.
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable {
-                        // Flush any pending debounced write FIRST, or ENTER
-                        // would submit the external field's stale text.
-                        runCatching { flushSync() }
-                        injector.submitSearch()
-                        injector.pressKey(KeyEvent.KEYCODE_ENTER)
-                    }
-                    .background(AbPrimary)
-                    .padding(vertical = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
+            } // end field scroll column
+            // Visible thumb only when the content overflows the viewport (SH).
+            // Corner chevrons beside it (bright = can scroll that way, tap =
+            // nudge); deliberately NARROW, hugging the right edge - full-width
+            // strips would steal caret taps from the first and last lines.
+            if (fieldScroll.maxValue > 0) {
+                val fieldChevScope = rememberCoroutineScope()
                 Text(
-                    "↵  Send Enter",
-                    color = AbOnSurface,
-                    modifier = Modifier.padding(horizontal = 24.dp),
+                    "▲",
+                    color = if (fieldScroll.value > 0) AbPrimaryBright
+                    else AbPrimaryBright.copy(alpha = 0.25f),
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 8.dp)
+                        .clickable(enabled = fieldScroll.value > 0) {
+                            fieldChevScope.launch {
+fieldScroll.animateScrollBy(-240f)
+                            }
+                        }
+                        .padding(4.dp),
+                )
+                Text(
+                    "▼",
+                    color = if (fieldScroll.value < fieldScroll.maxValue) AbPrimaryBright
+                    else AbPrimaryBright.copy(alpha = 0.25f),
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 8.dp)
+                        .clickable(enabled = fieldScroll.value < fieldScroll.maxValue) {
+                            fieldChevScope.launch {
+fieldScroll.animateScrollBy(240f)
+                            }
+                        }
+                        .padding(4.dp),
                 )
             }
+            if (fieldScroll.maxValue > 0) {
+                // chevZone: this viewport overlays its own corner chevrons, so
+                // the track stops clear of them (page-scrollbar treatment).
+                MenuScrollThumb(fieldScroll, endPadding = 3.dp, chevZone = 20.dp)
+            }
+            } // end BoxWithConstraints (field viewport)
+
             } // end Android-keyboard branch
         }
 
@@ -1133,8 +1351,12 @@ private fun RelayScreen(
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                 )
+                val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                val suggOverflow = listState.canScrollBackward || listState.canScrollForward
+                if (suggOverflow) {
+                    com.portalpad.app.ui.common.ScrollEdgeChevron(listState, up = true)
+                }
                 androidx.compose.foundation.layout.Box {
-                    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
                     val suggThumb = AbOnSurfaceMuted.copy(alpha = 0.6f)
                     androidx.compose.foundation.lazy.LazyColumn(
                         state = listState,
@@ -1215,7 +1437,10 @@ private fun RelayScreen(
                                                 "PortalPadRelay",
                                                 "suggestion pick '${s.title}' idx=$i url=${s.url != null} ok=$ok",
                                             )
-                                            if (ok) { injector.buzz(longPress = false); onClose() }
+                                            if (ok) {
+                                                injector.buzz(longPress = false)
+                                                requestClose()
+                                            }
                                         }
                                     }
                                     .padding(start = 14.dp, end = 20.dp, top = 11.dp, bottom = 11.dp),
@@ -1274,6 +1499,9 @@ private fun RelayScreen(
                         }
                     }
                 }
+                if (suggOverflow) {
+                    com.portalpad.app.ui.common.ScrollEdgeChevron(listState, up = false)
+                }
             }
         }
       }
@@ -1286,18 +1514,10 @@ private val MIRROR_HEIGHT = 120.dp
 /** Key height, set responsively per screen so the keyboard fits without scrolling. */
 private val LocalKbKeyHeight = compositionLocalOf { 46.dp }
 
-/**
- * Alternate-character layers reached via the "Swap layer" button. Layer 0 is normal;
- * layers 1..N apply these accent maps to the matching letters (unmapped keys stay as
- * their base letter). Cycle order: normal → grave → acute → circumflex → umlaut → normal.
- */
-private val ACCENT_TIERS: List<Map<Char, Char>> = listOf(
-    mapOf('a' to 'à', 'e' to 'è', 'i' to 'ì', 'o' to 'ò', 'u' to 'ù'),
-    mapOf('a' to 'á', 'e' to 'é', 'i' to 'í', 'o' to 'ó', 'u' to 'ú', 'y' to 'ý'),
-    mapOf('a' to 'â', 'e' to 'ê', 'i' to 'î', 'o' to 'ô', 'u' to 'û'),
-    mapOf('a' to 'ä', 'e' to 'ë', 'i' to 'ï', 'o' to 'ö', 'u' to 'ü', 'y' to 'ÿ'),
-)
-private val ACCENT_NAMES = listOf("Normal", "Grave à", "Acute á", "Circumflex â", "Umlaut ä")
+// Swap layer / accent tiers REMOVED (SH, 2026-07-23): the cycling-layers UI row
+// above the keys is gone, and symbols mode is paged 1/2 <-> 2/2 instead, sharing
+// SYM_PAGE_1 / SYM_PAGE_2 with the on-display keyboard so all PortalPad keyboards
+// emit one symbol set.
 
 /**
  * Grapheme-cluster boundaries. Emoji are multiple UTF-16 units (surrogate pairs, and
@@ -1370,6 +1590,120 @@ private fun Modifier.holdRepeat(
     },
 )
 
+/**
+ * A compact pill that opens a small menu of insertable tokens (domains, email
+ * hosts, URL schemes). Picking one inserts it at the caret via [onPick]. The menu
+ * matches the pill width, styled like the keyboard's surfaces.
+ */
+@Composable
+private fun QuickInsertDropdown(
+    label: String,
+    items: List<String>,
+    modifier: Modifier = Modifier,
+    onPick: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    // Menu matches the pill width (SH), like the keyboard-mode picker: the menu
+    // otherwise wraps its content and floats narrower than its button.
+    var pillWidth by remember { mutableStateOf(0.dp) }
+    val density = LocalDensity.current
+    Box(modifier) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { pillWidth = with(density) { it.size.width.toDp() } }
+                .clip(RoundedCornerShape(8.dp))
+                .background(AbSurface)
+                .border(1.dp, AbPrimaryDim, RoundedCornerShape(8.dp))
+                .clickable { open = true }
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label,
+                color = AbOnSurface,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                Icons.Filled.ArrowDropUp,
+                contentDescription = null,
+                tint = AbOnSurfaceMuted,
+            )
+        }
+        // A custom above-anchor Popup, NOT DropdownMenu: the whole keyboard sits
+        // below these pills inside the same window, so Compose saw plenty of room
+        // and opened the menu DOWNWARD over the keys while the chevron pointed up
+        // (SH). This provider pins the menu attached ABOVE the pill, as the
+        // chevron promises; a height cap + internal scroll (with a visible thumb)
+        // handles lists taller than the space.
+        if (open) {
+            androidx.compose.ui.window.Popup(
+                popupPositionProvider = remember {
+                    object : androidx.compose.ui.window.PopupPositionProvider {
+                        override fun calculatePosition(
+                            anchorBounds: androidx.compose.ui.unit.IntRect,
+                            windowSize: androidx.compose.ui.unit.IntSize,
+                            layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                            popupContentSize: androidx.compose.ui.unit.IntSize,
+                        ): androidx.compose.ui.unit.IntOffset {
+                            val x = anchorBounds.left
+                                .coerceAtMost(windowSize.width - popupContentSize.width)
+                                .coerceAtLeast(0)
+                            val y = (anchorBounds.top - popupContentSize.height)
+                                .coerceAtLeast(0)
+                            return androidx.compose.ui.unit.IntOffset(x, y)
+                        }
+                    }
+                },
+                onDismissRequest = { open = false },
+                properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+            ) {
+                Box(
+                    Modifier
+                        .width(pillWidth)
+                        .heightIn(max = 240.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AbSurfaceElevated)
+                        .border(1.dp, AbPrimaryDim, RoundedCornerShape(10.dp)),
+                ) {
+                    val menuScroll = rememberScrollState()
+                    val menuOverflow = menuScroll.maxValue > 0
+                    Column(Modifier.fillMaxWidth()) {
+                        if (menuOverflow) {
+                            com.portalpad.app.ui.common.ScrollEdgeChevron(menuScroll, up = true)
+                        }
+                        Box(Modifier.weight(1f, fill = false)) {
+                            Column(Modifier.verticalScroll(menuScroll).fillMaxWidth()) {
+                                items.forEachIndexed { i, item ->
+                                    if (i > 0) HorizontalDivider(color = AbPrimaryDim.copy(alpha = 0.5f))
+                                    Text(
+                                        item,
+                                        color = AbOnSurface,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { open = false; onPick(item) }
+                                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    )
+                                }
+                            }
+                            // Visible thumb when the list overflows the cap (SH).
+                            if (menuOverflow) {
+                                MenuScrollThumb(menuScroll)
+                            }
+                        }
+                        if (menuOverflow) {
+                            com.portalpad.app.ui.common.ScrollEdgeChevron(menuScroll, up = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** One clipboard action button (Select all / Cut / Copy / Paste / Mic / Clear). */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -1406,25 +1740,6 @@ private fun RowScope.KbClipButton(
     }
 }
 
-/** One segment of the keyboard-source toggle (Custom | Android). */
-@Composable
-private fun RowScope.KbModeSegment(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .weight(1f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) AbPrimary else AbSurfaceElevated)
-            .clickable { onClick() }
-            .padding(vertical = 9.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label,
-            color = if (selected) AbOnSurface else AbOnSurfaceMuted,
-            style = MaterialTheme.typography.labelLarge,
-        )
-    }
-}
 
 /** One key on the custom keyboard. If [repeatScope] is set, the key auto-repeats while held. */
 @Composable
@@ -1573,23 +1888,32 @@ private fun SelectionHandle(
  * anything, and backspace/caret are exact because we own the buffer. Falls back to
  * keystroke forwarding only if the accessibility service isn't connected.
  */
+// internal (was private): the floating-keyboard overlay reuses this exact
+// keyboard so the two hosts cannot drift. Its private helpers stay private -
+// they are only called from within this function, which stays in this file.
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun ColumnScope.CustomKeyboardSection(
+internal fun ColumnScope.CustomKeyboardSection(
     injector: InputInjector,
     initialText: String,
     initialCaret: Int,
     initialAnchor: Int = -1,
-    mirrorHeight: Dp = MIRROR_HEIGHT,
+    // false = the floating keyboard: no mirror/text-box preview and none of the
+    // centering slack, so the clip row + keys pack compactly to the bottom. The
+    // buffer/caret still exist internally (the clip actions and SET_TEXT tracking
+    // need them); only the on-phone preview of them is dropped. You watch the text
+    // appear on the external display instead - the whole point of the mode.
+    showMirror: Boolean = true,
     onState: (String, Int) -> Unit = { _, _ -> },
 ) {
     var buffer by remember { mutableStateOf(initialText) }
     var caret by remember { mutableIntStateOf(initialCaret.coerceIn(0, initialText.length)) }
     var shift by remember { mutableStateOf(false) }
+    var capsLock by remember { mutableStateOf(false) }
+    var lastShiftTapAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     var symbols by remember { mutableStateOf(false) }
-    // Accent swap layer: 0 = normal letters; 1..ACCENT_TIERS.size apply an accent map.
-    // Cycled by the "Swap layer" button; only affects letter mode (ignored under ?123).
-    var letterLayer by remember { mutableIntStateOf(0) }
+    // Symbols pager: false = page 1/2, true = 2/2. Reset when leaving ?123.
+    var symPage2 by remember { mutableStateOf(false) }
     // Emoji picker: when on, the keyboard is replaced by the emoji grid. emojiCat is the
     // selected tab (0 = Recent, 1.. = EMOJI_CATEGORIES). Recent is persisted across opens.
     var emoji by remember { mutableStateOf(false) }
@@ -1733,7 +2057,7 @@ private fun ColumnScope.CustomKeyboardSection(
             buffer = buffer.substring(0, c) + s + buffer.substring(c)
             caret = c + s.length
         }
-        if (shift) shift = false
+        if (shift && !capsLock) shift = false
         pushText()
     }
     fun backspace() {
@@ -1905,8 +2229,13 @@ private fun ColumnScope.CustomKeyboardSection(
     // Vertical scroll for the multi-line mirror, plus the viewport height in px so
     // we can keep the caret's line in view as you type / move it.
     val mirrorScroll = rememberScrollState()
-    val mirrorViewportPx = with(androidx.compose.ui.platform.LocalDensity.current) {
-        mirrorHeight.toPx()
+    // MEASURED, not derived: the field is elastic now, so its height is known
+    // only at layout. Seeded with the old fixed height until the first pass.
+    var mirrorViewportPx by remember {
+        androidx.compose.runtime.mutableFloatStateOf(0f)
+    }
+    with(androidx.compose.ui.platform.LocalDensity.current) {
+        if (mirrorViewportPx == 0f) mirrorViewportPx = MIRROR_HEIGHT.toPx()
     }
     // True while the caret handle is being dragged, so the caret renders solid (not
     // blinking) and stays visible under your finger as you scrub it.
@@ -1944,25 +2273,28 @@ private fun ColumnScope.CustomKeyboardSection(
         }
     }
 
-    // Top slack: with the matching spacer below the clipboard row, this centers the
-    // field + clipboard group in the space above the keyboard. Collapses to 0 on short
-    // screens (keyboard stays bottom-anchored, group packs up against it).
-    Spacer(Modifier.weight(1f))
-    // The field, wrapped in a non-clipping Box so the magnifier bubble (added right after
-    // the Surface) can render ABOVE the field — same window as the drag (so it doesn't
-    // cancel the gesture the way a Popup did), but outside the field's rounded clip.
-    Box(Modifier.fillMaxWidth()) {
+    // ELASTIC (2026-07-23): the mirror weight-fills whatever the fixed rows leave
+    // over. Keys are fixed-size and NEVER shrink; anything that appears above
+    // (the suggestions row, the picker) shrinks THIS field instead - SH's
+    // priority, stated exactly. This replaced two generations of estimate-based
+    // sizing whose overhead constant was wrong in both directions at once
+    // (dead gap below the clip row + shrunken keys, SH screenshots).
+    // The field is wrapped in a non-clipping Box so the magnifier bubble (added
+    // right after the Surface) can render ABOVE the field — same window as the
+    // drag — outside the field's rounded clip.
+    if (showMirror) Box(Modifier.fillMaxWidth().weight(1f)) {
     // Mirror bar: read-only multi-line view of the field's text with our caret +
     // move arrows. Wraps long text and scrolls vertically when it overflows.
-    Surface(color = AbSurface, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(color = AbSurface, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp).fillMaxHeight(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 Modifier
                     .weight(1f)
-                    .height(mirrorHeight)
+                    .fillMaxHeight()
+                    .onGloballyPositioned { mirrorViewportPx = it.size.height.toFloat() }
                     .pointerInput(buffer) {
                         // Tap anywhere in the field — including blank space past the
                         // text or below the last line — to place the caret. Map the
@@ -2131,7 +2463,7 @@ private fun ColumnScope.CustomKeyboardSection(
                 // text overflows the field. Geometry from mirrorScroll; fades via alpha.
                 if (mirrorScroll.maxValue > 0) {
                     val dens = LocalDensity.current
-                    val trackPx = with(dens) { mirrorHeight.toPx() }
+                    val trackPx = mirrorViewportPx
                     val minThumb = with(dens) { 18.dp.toPx() }
                     val thumbPx = (trackPx * trackPx / (trackPx + mirrorScroll.maxValue))
                         .coerceIn(minThumb, trackPx)
@@ -2152,7 +2484,7 @@ private fun ColumnScope.CustomKeyboardSection(
             val canLeft = caret > 0
             val canRight = caret < buffer.length
             Column(
-                Modifier.height(mirrorHeight),
+                Modifier.fillMaxHeight(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(
@@ -2406,7 +2738,8 @@ private fun ColumnScope.CustomKeyboardSection(
         pushText()
     }
 
-    Spacer(Modifier.height(12.dp))
+    // Gap below the mirror; gone with the mirror on the floating keyboard.
+    if (showMirror) Spacer(Modifier.height(12.dp))
     // Clipboard actions. Select all highlights the whole field (mirrored to the glasses
     // field); Cut/Copy act on the selection or, if none, the whole text; Paste drops the
     // clipboard at the caret; the trash icon clears the field. While an Undo is on offer
@@ -2507,28 +2840,19 @@ private fun ColumnScope.CustomKeyboardSection(
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
         listOf("z", "x", "c", "v", "b", "n", "m"),
     )
-    val symbolRows = listOf(
-        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
-        listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/"),
-        listOf("*", "\"", "'", ":", ";", "!", "?"),
-    )
+    // Shared with the on-display keyboard - one symbol set for every PortalPad
+    // keyboard. Digits live in the persistent number row (both modes) instead of
+    // being page 1's first row.
+    val symbolRows =
+        if (symPage2) com.portalpad.app.presentation.SYM_PAGE_2
+        else com.portalpad.app.presentation.SYM_PAGE_1
     val rows = if (symbols) symbolRows else letterRows
 
-    // Label for a letter/number key: applies the active accent layer (letter mode
-    // only) then shift. Numbers and unmapped letters fall through unchanged.
+    // Label for a letter key: shift only (accent layers removed with Swap layer).
     fun keyLabel(k: String): String {
         if (symbols) return k
-        val accented = if (letterLayer in 1..ACCENT_TIERS.size) {
-            ACCENT_TIERS[letterLayer - 1][k.firstOrNull()]
-        } else null
-        val ch = accented?.toString() ?: k
-        return if (shift) ch.uppercase() else ch
+        return if (shift) k.uppercase() else k
     }
-    // True when this key's glyph is swapped by the active accent layer — used to tint
-    // it (highlight A: glyph only). False on the normal layer and for unmapped keys.
-    fun isSwapped(k: String): Boolean =
-        !symbols && letterLayer in 1..ACCENT_TIERS.size &&
-            ACCENT_TIERS[letterLayer - 1][k.firstOrNull()] != null
     // Record an emoji into the persisted recent list (most-recent-first, deduped, capped).
     fun recordRecent(e: String) {
         val updated = (listOf(e) + recent.filter { it != e }).take(32)
@@ -2542,7 +2866,8 @@ private fun ColumnScope.CustomKeyboardSection(
     // 16dp matches the outer Column's spacedBy(16) gap that sits ABOVE this BoxWithConstraints
     // (between the keyboard-source toggle and the field) — without it the top gap would read
     // 16dp larger than the bottom gap and the group would look low rather than centered.
-    Spacer(Modifier.weight(1f))
+    // No slack spacers at all any more: the elastic mirror above absorbs every
+    // spare dp, so the clip row and keys pack at the bottom by construction.
     Spacer(Modifier.height(16.dp))
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (listening) {
@@ -2794,63 +3119,45 @@ private fun ColumnScope.CustomKeyboardSection(
                 KbKey("⌫", weight = 2f, bg = AbSurface, fg = AbDanger, repeatScope = scope) { backspace() }
             }
         } else {
-        // Swap-layer control (letter mode only): cycles the whole board through the
-        // accent tiers. Dots show the current layer; the label names it.
-        if (!symbols) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (letterLayer > 0) AbPrimary else AbSurfaceElevated)
-                        .clickable {
-                            injector.buzz()
-                            letterLayer = (letterLayer + 1) % (ACCENT_TIERS.size + 1)
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        "⟳  Swap layer",
-                        color = if (letterLayer > 0) AbOnSurface else AbOnSurfaceMuted,
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (i in 0..ACCENT_TIERS.size) {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (i == letterLayer) AbPrimaryBright else AbSurface),
-                        )
-                    }
-                }
-                Text(
-                    ACCENT_NAMES[letterLayer],
-                    color = AbOnSurfaceMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+        // Quick-insert dropdowns: the keyboard's own first row (inherits the 7dp
+        // row rhythm, so the gap below matches every key row - SH's spec). Lives
+        // inside the keyboard branch, so the emoji/gesture/mic panels replace it
+        // along with the keys. Menus open UPWARD here (no room below), hence the
+        // up chevron on the pills.
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QuickInsertDropdown(
+                label = ".com",
+                items = listOf(".com", ".net", ".org", ".io", ".co", ".app", ".dev", ".gg"),
+                modifier = Modifier.weight(1f),
+            ) { insert(it) }
+            QuickInsertDropdown(
+                label = "@mail",
+                items = listOf(
+                    "@gmail.com", "@yahoo.com", "@outlook.com", "@icloud.com",
+                    "@proton.me", "@hotmail.com",
+                ),
+                modifier = Modifier.weight(1f),
+            ) { insert(it) }
+            QuickInsertDropdown(
+                label = "https://",
+                items = listOf("https://", "http://", "www.", "ftp://"),
+                modifier = Modifier.weight(1f),
+            ) { insert(it) }
         }
-        // Persistent number row in letter mode (symbol mode's first row is already
-        // digits, so it isn't duplicated there).
-        if (!symbols) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0").forEach { d ->
-                    KbKey(d, bg = AbSurface, fg = AbPrimaryBright, repeatScope = scope, preview = true) { insert(d) }
-                }
+        // Persistent number row in BOTH modes: the paged symbol layout (shared with
+        // the on-display keyboard) has no digit row of its own.
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0").forEach { d ->
+                KbKey(d, bg = AbSurface, fg = AbPrimaryBright, repeatScope = scope, preview = true) { insert(d) }
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             rows[0].forEach { k ->
                 KbKey(
                     keyLabel(k),
-                    fg = if (isSwapped(k)) AbAccent else AbOnSurface,
                     repeatScope = scope,
                     preview = true,
                 ) { insert(keyLabel(k)) }
@@ -2863,7 +3170,6 @@ private fun ColumnScope.CustomKeyboardSection(
             rows[1].forEach { k ->
                 KbKey(
                     keyLabel(k),
-                    fg = if (isSwapped(k)) AbAccent else AbOnSurface,
                     repeatScope = scope,
                     preview = true,
                 ) { insert(keyLabel(k)) }
@@ -2871,17 +3177,41 @@ private fun ColumnScope.CustomKeyboardSection(
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (symbols) {
-                Spacer(Modifier.weight(1.5f))
-            } else {
-                KbKey("⇧", weight = 1.5f, bg = AbSurface, fg = if (shift) AbAccent else AbPrimaryBright) {
+                // Symbols pager, in the shift key's slot - "1/2" shows the page you
+                // are ON; tapping flips (same convention as the on-display keyboard).
+                KbKey(
+                    if (symPage2) "2/2" else "1/2",
+                    weight = 1.5f, bg = AbSurface, fg = AbPrimaryBright,
+                ) {
                     injector.buzz()
-                    shift = !shift
+                    symPage2 = !symPage2
+                }
+            } else {
+                KbKey(
+                    if (capsLock) "⇪" else "⇧",
+                    weight = 1.5f,
+                    bg = if (capsLock) AbPrimary else AbSurface,
+                    fg = if (capsLock) AbOnSurface else if (shift) AbAccent else AbPrimaryBright,
+                ) {
+                    injector.buzz()
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (capsLock) {
+                        capsLock = false
+                        shift = false
+                        lastShiftTapAt = 0L
+                    } else if (now - lastShiftTapAt <= CAPS_LOCK_DOUBLE_TAP_MS) {
+                        capsLock = true
+                        shift = true
+                        lastShiftTapAt = 0L
+                    } else {
+                        shift = !shift
+                        lastShiftTapAt = now
+                    }
                 }
             }
             rows[2].forEach { k ->
                 KbKey(
                     keyLabel(k),
-                    fg = if (isSwapped(k)) AbAccent else AbOnSurface,
                     repeatScope = scope,
                     preview = true,
                 ) { insert(keyLabel(k)) }
@@ -2889,9 +3219,13 @@ private fun ColumnScope.CustomKeyboardSection(
             KbKey("⌫", weight = 1.5f, bg = AbSurface, fg = AbDanger, repeatScope = scope) { backspace() }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            KbKey(if (symbols) "ABC" else "?123", weight = 1.5f, bg = AbSurface, fg = AbOnSurfaceMuted) {
+            // "#@!", not "?123" (SH): the digit row is always visible now, so a
+            // label promising numbers described keys the toggle no longer reveals.
+            KbKey(if (symbols) "ABC" else "#@!", weight = 1.5f, bg = AbSurface, fg = AbOnSurfaceMuted) {
                 injector.buzz()
                 symbols = !symbols
+                // Always land on page 1 when entering (or re-entering) symbols.
+                symPage2 = false
             }
             if (!symbols) {
                 KbKey("🙂", weight = 1f, bg = AbSurface) {
@@ -2948,6 +3282,7 @@ private fun ColumnScope.CustomKeyboardSection(
 // updates ~450ms after a typing pause instead of live per key. Flip this
 // back only with fresh log evidence.
 private const val FORWARD_LIVE_KEYSTROKES = false
+private const val CAPS_LOCK_DOUBLE_TAP_MS = 400L
 
 // FLUSHES ARE PAUSE-GATED — the rolling ceiling is deliberately GONE.
 // Evidence (full log 2026-07-17 22:11): once a write migrates the IME target
@@ -2961,15 +3296,6 @@ private const val FORWARD_LIVE_KEYSTROKES = false
 // pause. The pause threshold is the RELAY_PAUSE_FLUSH_MS pref (tunable in
 // Settings; default 600ms). Do NOT reintroduce mid-typing writes without new
 // evidence that the ROM stopped treating IME taps this way.
-
-// True when the soft keyboard is currently visible for this window. Platform
-// insets API (minSdk 30 covers WindowInsets.Type.ime()). On any failure,
-// returns false so the caller's reclaim still runs — the safe fallback is the
-// old always-reclaim behavior.
-private fun imeCurrentlyVisible(view: android.view.View): Boolean =
-    runCatching {
-        view.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true
-    }.getOrDefault(false)
 
 private val VIRTUAL_KEYMAP: android.view.KeyCharacterMap by lazy {
     android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)

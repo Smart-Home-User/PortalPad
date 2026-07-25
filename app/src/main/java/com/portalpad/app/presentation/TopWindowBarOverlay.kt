@@ -46,7 +46,12 @@ import kotlinx.coroutines.withContext
  *     commit click from [InputInjector.clickEvents] -- the same injected-cursor
  *     plumbing the rest of the app uses.
  *
- * Only constructed by PortalPadForegroundService when DESKTOP_MODE_ENABLED.
+ * Constructed by PortalPadForegroundService in BOTH modes, with [isDesktopMode]
+ * selecting the control set: desktop gets the window operations (minimize,
+ * maximize, unmaximize, caption, arrange, stack, session, close), standard gets
+ * navigation only (back, home, close). An earlier version of this note claimed the
+ * bar existed only in desktop mode, which was wrong and would have ruled out
+ * putting anything mode-independent on it.
  */
 class TopWindowBarOverlay(
     serviceContext: Context,
@@ -99,10 +104,21 @@ class TopWindowBarOverlay(
     // control whose action doesn't currently apply. controlAvailability pairs each
     // desktop button with its precondition over the live window state.
     private var availabilityPollJob: Job? = null
-    private data class WinState(val count: Int, val hasMaximized: Boolean, val hasSession: Boolean)
+    private data class WinState(
+        val count: Int,
+        val hasMaximized: Boolean,
+        val hasSession: Boolean,
+        /** User windows a maximize could still act on (not already maximized by
+         *  tracked id or flagged package). Mirrors hasMaximized's philosophy:
+         *  a control lights only when it would actually do something. */
+        val maximizable: Int,
+    )
     private var lastWinState: WinState? = null
     private var controlAvailability: List<Pair<TextView, (WinState) -> Boolean>> = emptyList()
     private var hoveredButton: View? = null
+    /** The caption-toggle button, kept for the directional tooltip refresh
+     *  (desktop bar only; null on the standard bar and after dismiss). */
+    private var captionButton: TextView? = null
 
     // Hover tooltip: a small pill shown below the hovered control button (mirrors
     // the dock's mic/search tooltip, but View-based since this bar isn't Compose).
@@ -237,6 +253,10 @@ class TopWindowBarOverlay(
                     multi = { launchMinimizePickerOnPhone() },
                 )
             }
+            // Font glyph on purpose, NOT a drawn mirror of Unmaximize: a mirrored pair
+            // differed only in arrow direction, which SH judged too easy to confuse
+            // at bar size (tried 2026-07-22, reverted same day). Glyph-vs-icon keeps
+            // the adjacent pair unmistakable at a glance.
             val btnMaximize = controlButton("\u26F6", "Maximize window\u2026") {   // ⛶ — one window: maximize it; several: pick on phone
                 onSingleOrPick(
                     emptyMsg = "No windows to maximize",
@@ -259,12 +279,27 @@ class TopWindowBarOverlay(
                     multi = { launchMaximizePickerOnPhone() },
                 )
             }
-            val btnRestoreFreeform = controlButton("\u2750", "Unmaximize") {  // ❐ — shrink the maximized window back to a normal floating window
+            // Drawn icon (big window, arrow shrinking toward a small one): SH's
+            // composition; the old drop-shadow glyph read as "copy".
+            val btnRestoreFreeform = iconControlButton(
+                com.portalpad.app.R.drawable.ic_window_unmaximize,
+                "Unmaximize",
+            ) {  // ❐ — shrink the maximized window back to a normal floating window
                 restoreFreeform()  // self-guards: toasts when there's no maximized window
             }
-            val btnCaptionHandle = controlButton("\u25AD", "Window top bar") {  // ▭ — collapse the window top bar to a slim handle (or expand back)
+            // "Window top bar" named the wrong bar: it reads as THIS bar, but it acts
+            // on the focused window's caption. Neutral wording covers both directions,
+            // because nothing here knows which way the caption is currently set -
+            // toggleCaptionHandle() flips it blind and returns only success. A
+            // directional label needs that call to report the resulting state plus a
+            // WinState field to reconcile it; deliberately a separate change.
+            val btnCaptionHandle = iconControlButton(
+                com.portalpad.app.R.drawable.ic_window_titlebar,
+                "Show or hide window title bar",
+            ) {  // ▭ — collapse the window top bar to a slim handle (or expand back)
                 requireWindows(1, "No windows") { toggleWindowTopBar() }
             }
+            captionButton = btnCaptionHandle
             val btnArrange = controlButton("\u2637", "Arrange evenly") { // ☷ (even columns)
                 requireWindows(2, "Need at least 2 windows to arrange") { arrangeEvenly() }
             }
@@ -282,7 +317,9 @@ class TopWindowBarOverlay(
             }
             controlAvailability = listOf(
                 btnMinimize to { st: WinState -> st.count >= 1 },
-                btnMaximize to { st: WinState -> st.count >= 1 },
+                // maximizable, not count: with every open window already maximized
+                // the button stayed bright while doing nothing (SH field report).
+                btnMaximize to { st: WinState -> st.maximizable >= 1 },
                 btnRestoreFreeform to { st: WinState -> st.hasMaximized },
                 btnCaptionHandle to { st: WinState -> st.count >= 1 },
                 btnArrange to { st: WinState -> st.count >= 2 },
@@ -291,7 +328,17 @@ class TopWindowBarOverlay(
                 btnRestore to { st: WinState -> st.hasSession },
                 btnClose to { st: WinState -> st.count >= 1 },
             )
+            // Mode switch leads, in its own group. It is the only control here that
+            // is not a window operation, and the leading slot is the one position
+            // that stays put in BOTH modes - the row is centered and the desktop set
+            // is three times the size of the standard one, so no interior slot is
+            // ordinally stable. It is also as far from ✕ as the row allows, which
+            // matters because both close everything.
+            // Deliberately ABSENT from controlAvailability above: every other button
+            // dims with no windows open, and that is exactly when you are most
+            // likely to want to change mode.
             listOf(
+                listOf(modeSwitchButton()),
                 listOf(btnMinimize, btnMaximize, btnRestoreFreeform, btnCaptionHandle),
                 listOf(btnArrange, btnArrangeOrder, btnStack),
                 listOf(btnRestore),
@@ -313,7 +360,14 @@ class TopWindowBarOverlay(
                 showCloseAllConfirm()
             }
             controlAvailability = emptyList()
+            captionButton = null
+            // Same leading slot as the desktop set, so the mode switch is "the first
+            // icon" in both. This is the direction that would otherwise be
+            // impossible: without it, theater mode has no way back to desktop from
+            // the display itself, since the trackpad's Arrange pill and its wheel
+            // only exist in desktop mode.
             listOf(
+                listOf(modeSwitchButton()),
                 listOf(btnBack, btnHome),
                 listOf(btnClose),
             )
@@ -375,6 +429,7 @@ class TopWindowBarOverlay(
             barParams = lp
             attachRetries = 0
             Log.d(TAG, "Window control bar attached on display ${display.displayId}")
+            refreshCaptionLabel()
         } catch (t: Throwable) {
             // Retry marker (grep: "TopBar 2032 attach retry") — dock parity:
             // transient a11y-token errors settle within a couple of cycles.
@@ -592,6 +647,9 @@ class TopWindowBarOverlay(
                 background = GradientDrawable().apply {
                     cornerRadius = 18f * density
                     setColor("#F21A1226".toColorInt())
+                    // Standard popup hairline (SH): every display popup gets
+                    // the violet border the phone dialogs use (AbPrimaryDim).
+                    setStroke((1 * density).toInt(), "#5B3CAA".toColorInt())
                 }
             }
             val msg = TextView(displayContext).apply {
@@ -604,22 +662,7 @@ class TopWindowBarOverlay(
             }
             card.addView(msg)
             fun pill(label: String, textColor: Int, fill: Int, onTap: () -> Unit): TextView =
-                TextView(displayContext).apply {
-                    text = label
-                    contentDescription = label
-                    setTextColor(textColor)
-                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 16f * density)
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    val ph = (20 * density).toInt(); val pv = (10 * density).toInt()
-                    setPadding(ph, pv, ph, pv)
-                    isClickable = true
-                    background = GradientDrawable().apply {
-                        cornerRadius = 12f * density
-                        setColor(fill)
-                    }
-                    setOnClickListener { onTap() }
-                }
+                confirmPill(label, textColor, fill, onTap)
             fun hgap() = TextView(displayContext).apply { width = (12 * density).toInt() }
             val btnCancel = pill("Cancel", "#F2F2F5".toColorInt(), "#332A2140".toColorInt()) {
                 dismissConfirm()
@@ -662,18 +705,47 @@ class TopWindowBarOverlay(
                 confirmButtons = listOf(btnCancel, btnCloseAll)
             }
 
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                overlayHost.windowType,
-                // Not focusable; clicks come via the injected-cursor click flow.
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.TRANSLUCENT,
-            ).apply { gravity = Gravity.CENTER }
-            runCatching { windowManager.addView(card, params) }
-                .onSuccess { confirmView = card; confirmParams = params }
-            com.portalpad.app.service.PortalPadForegroundService.raiseCursor()
+            attachConfirmCard(card, confirmButtons)
         }
+    }
+
+    /** One confirm-card pill. Extracted so the close-all card and the mode-switch
+     *  card cannot drift apart in size, weight or corner radius. */
+    private fun confirmPill(label: String, textColor: Int, fill: Int, onTap: () -> Unit): TextView =
+        TextView(displayContext).apply {
+            text = label
+            contentDescription = label
+            setTextColor(textColor)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 16f * density)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            val ph = (20 * density).toInt(); val pv = (10 * density).toInt()
+            setPadding(ph, pv, ph, pv)
+            isClickable = true
+            background = GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(fill)
+            }
+            // Same double-fire protection as the bar buttons; see debouncedClick.
+            setOnClickListener(debouncedClick(label, onTap))
+        }
+
+    /** Attach a built confirm card centered on the display and record it, so the
+     *  cursor hit-test flow and [dismissConfirm] find it. Shared by both cards;
+     *  each builds its own rows, since their layouts genuinely differ. */
+    private fun attachConfirmCard(card: LinearLayout, buttons: List<TextView>) {
+        confirmButtons = buttons
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayHost.windowType,
+            // Not focusable; clicks come via the injected-cursor click flow.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.CENTER }
+        runCatching { windowManager.addView(card, params) }
+            .onSuccess { confirmView = card; confirmParams = params }
+        com.portalpad.app.service.PortalPadForegroundService.raiseCursor()
     }
 
     private fun dismissConfirm() {
@@ -1284,6 +1356,7 @@ class TopWindowBarOverlay(
             background = GradientDrawable().apply {
                 cornerRadius = 10f * density
                 setColor("#E61A1226".toColorInt())   // dark, slightly translucent
+                setStroke((1 * density).toInt(), "#5B3CAA".toColorInt())
             }
         }
         // Measure to size the window and center it under the anchor.
@@ -1352,7 +1425,201 @@ class TopWindowBarOverlay(
             cornerRadius = 14f * density
             setColor(Color.TRANSPARENT)
         }
-        setOnClickListener { onClick() }
+        setOnClickListener(debouncedClick(description, onClick))
+    }
+
+    /**
+     * Wrap a button action so a double-fire counts once.
+     *
+     * Evidence (modeswitch.txt, 2026-07-22): on this hardware an injected tap BOTH
+     * dispatches natively to the TextView AND is hit-tested by the cursor click
+     * flow, so every bar and confirm button fired twice, 2-5ms apart. The
+     * mode-switch survived only by accident - the confirm-card null guard deduped
+     * the second card and DataStore collapsed the second identical write - but
+     * "Manage Windows" and the on-phone pickers have no such guards. Debouncing at
+     * the listener covers both fire paths (the hit-test calls performClick, which
+     * lands here too) for every current and future button. 300ms is generous for a
+     * 5ms echo while staying below any deliberate repeat tap.
+     */
+    private fun debouncedClick(label: String, action: () -> Unit): View.OnClickListener {
+        var lastAt = 0L
+        return View.OnClickListener {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastAt < CLICK_DEBOUNCE_MS) {
+                Log.d(TAG, "click '$label' debounced (${now - lastAt}ms after previous)")
+            } else {
+                lastAt = now
+                action()
+            }
+        }
+    }
+
+    /**
+     * The display-mode switch, for whichever mode we are NOT in.
+     *
+     * Glyph shows the DESTINATION, not the current state, matching every other
+     * button here (✕ closes, ← goes back) and matching the tooltip, which reads
+     * "switch to X". A glyph showing the current mode would contradict its own
+     * label.
+     *
+     * NO chip background, deliberately - there was one (low-alpha fill), and it
+     * failed twice over. SH read it as a stray highlight, not a category marker;
+     * and the hover system, whose contract is "all button backgrounds are
+     * transparent GradientDrawables, hover = scale", actively wiped the fill on
+     * the first cursor pass - so it only ever showed between bar creation and
+     * the first hover, flickering off exactly when you looked at it. The leading
+     * separator group and the drawn icon carry the category distinction alone.
+     * Do not reintroduce a background fill on any bar button without changing
+     * the hover contract first.
+     */
+    private fun modeSwitchButton(): TextView {
+        val toDesktop = !isDesktopMode
+        val label = if (toDesktop) "Switch to desktop mode" else "Switch to theater mode"
+        // Drawn icons (TV / monitor), not font glyphs: after four rounds of glyph
+        // shopping, no character said "TV" or "monitor" without a wrong
+        // connotation (antenna = live broadcast, curved = the curved-virtual-
+        // display feature other XR apps ship). The vectors ride in an ImageSpan
+        // so the button stays a TextView and all plumbing (hit-test list,
+        // tooltip, debounce, chip) is untouched. Bounds use the PINNED density,
+        // same as controlButton's text size, so the icon does not resize when
+        // the external-display DPI slider moves. Tint = barGlyphColor(), the
+        // adaptation emoji would have broken.
+        val iconRes = if (toDesktop) {
+            com.portalpad.app.R.drawable.ic_mode_desktop
+        } else {
+            com.portalpad.app.R.drawable.ic_mode_theater
+        }
+        return iconControlButton(iconRes, label) { showModeSwitchConfirm(toDesktop) }
+    }
+
+    /**
+     * A [controlButton] whose face is a drawn vector instead of a font glyph.
+     * The drawable rides in an ImageSpan so the button stays a TextView and all
+     * plumbing (flat hit-test list, tooltip, debounce, chip) is untouched. Bounds
+     * use the PINNED density, matching controlButton's text sizing, so icons do
+     * not resize when the external-display DPI slider moves. Tint =
+     * [barGlyphColor], same adaptation the glyphs get from setTextColor.
+     */
+    private fun iconControlButton(
+        iconRes: Int,
+        description: String,
+        onClick: () -> Unit,
+    ): TextView = controlButton(" ", description, onClick).apply {
+        val icon = displayContext.getDrawable(iconRes)?.mutate() ?: return@apply
+        icon.setTint(barGlyphColor())
+        val px = (26 * density).toInt()
+        icon.setBounds(0, 0, px, px)
+        text = android.text.SpannableString(" ").apply {
+            setSpan(
+                android.text.style.ImageSpan(icon, android.text.style.ImageSpan.ALIGN_CENTER),
+                0, 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+    }
+
+    /**
+     * Confirm before switching, because this closes everything open on the display.
+     *
+     * Note the bar destroys ITSELF as a result: the foreground service tears down
+     * and reattaches this overlay on the DESKTOP_MODE trigger with the other button
+     * set. So the card is dismissed before the pref write, never after — otherwise
+     * teardown races a view that is still attached.
+     */
+    private fun showModeSwitchConfirm(toDesktop: Boolean) {
+        // MODE-SWITCH log prefix (also used by the service's DESKTOP_MODE handler)
+        // so one grep shows the whole chain: tap → confirm → write → teardown.
+        // Added after a one-time first-run-after-install failure where the pref
+        // write landed but the display ended up showing PortalPad's phone UI;
+        // unreproducible since, so the path logs every step for next time.
+        Log.i(TAG, "MODE-SWITCH tap: confirm requested (toDesktop=$toDesktop)")
+        container?.post {
+            if (confirmView != null) return@post
+            val pad = (16 * density).toInt()
+            val card = LinearLayout(displayContext).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(pad, pad, pad, pad)
+                background = GradientDrawable().apply {
+                    cornerRadius = 18f * density
+                    setColor("#F21A1226".toColorInt())
+                    // Standard popup hairline (SH): every display popup gets
+                    // the violet border the phone dialogs use (AbPrimaryDim).
+                    setStroke((1 * density).toInt(), "#5B3CAA".toColorInt())
+                }
+            }
+            card.addView(TextView(displayContext).apply {
+                text = if (toDesktop) "Switch to desktop mode?" else "Switch to theater mode?"
+                setTextColor("#F2F2F5".toColorInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 18f * density)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, (6 * density).toInt())
+            })
+            card.addView(TextView(displayContext).apply {
+                // WHAT the target mode is (SH) - one voice across all three
+                // switch popups; the cost line follows below.
+                text = if (toDesktop) {
+                    "Desktop mode opens apps as movable, resizable windows on the external display."
+                } else {
+                    "Theater mode shows one app at a time, filling the external display."
+                }
+                setTextColor("#F2F2F5".toColorInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 14f * density)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, (8 * density).toInt())
+            })
+            card.addView(TextView(displayContext).apply {
+                text = "This closes anything open on the external display. " +
+                    "Reopen apps from the dock afterward."
+                setTextColor("#CCF2F2F5".toColorInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 14f * density)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, (14 * density).toInt())
+            })
+            val btnCancel = confirmPill("Cancel", "#F2F2F5".toColorInt(), "#332A2140".toColorInt()) {
+                Log.i(TAG, "MODE-SWITCH cancelled (toDesktop=$toDesktop)")
+                dismissConfirm()
+            }
+            val btnSwitch = confirmPill(
+                if (toDesktop) "Switch to desktop" else "Switch to theater",
+                "#FFC8A6FF".toColorInt(),
+                "#332A2140".toColorInt(),
+            ) {
+                dismissConfirm()
+                // scope is nulled in dismiss(); if the bar is being torn down at
+                // this exact moment the write would silently never happen. Say so
+                // instead — a silent no-op here looks identical to the teardown
+                // bug this logging exists to catch.
+                val s = scope
+                if (s == null) {
+                    Log.w(TAG, "MODE-SWITCH confirmed but scope is null; pref NOT written")
+                } else {
+                    Log.i(TAG, "MODE-SWITCH confirmed (toDesktop=$toDesktop); writing pref")
+                    s.launch {
+                        runCatching {
+                            com.portalpad.app.PortalPadApp.instance.prefs.setBool(
+                                com.portalpad.app.data.PreferencesRepository.Keys.DESKTOP_MODE_ENABLED,
+                                toDesktop,
+                            )
+                        }.onSuccess {
+                            Log.i(TAG, "MODE-SWITCH pref write done (toDesktop=$toDesktop)")
+                        }.onFailure {
+                            Log.w(TAG, "MODE-SWITCH pref write FAILED: ${it.message}")
+                        }
+                    }
+                }
+            }
+            val row = LinearLayout(displayContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            row.addView(btnCancel)
+            row.addView(TextView(displayContext).apply { width = (12 * density).toInt() })
+            row.addView(btnSwitch)
+            card.addView(row)
+            attachConfirmCard(card, listOf(btnCancel, btnSwitch))
+        }
     }
 
     /** A hairline separator between control-button groups: a thin vertical rule in
@@ -1501,6 +1768,35 @@ class TopWindowBarOverlay(
                     com.portalpad.app.PortalPadApp.instance, display, "Couldn't toggle window top bar", 2500L,
                 )
             }
+            // The toggle path settle-verifies internally, so the state read here
+            // reflects the flip - the tooltip goes directional right away.
+            refreshCaptionLabel()
+        }
+    }
+
+    /**
+     * Directional caption tooltip: read the actual state and label the ACTION -
+     * "Collapse…" while the caption is showing, "Expand…" while it is the slim
+     * handle - falling back to the neutral wording whenever the caption nodes are
+     * unreadable (they go dark for seconds around launches and decor rebuilds).
+     * Refreshed on bar build and after each toggle. An external caption change
+     * between those moments (an app's own fullscreen convert) can leave the label
+     * stale until the next refresh - accepted: polling a11y nodes every 2s to
+     * keep a tooltip honest would be the tail wagging the dog, and the fallback
+     * wording is never WRONG, only less specific.
+     */
+    private fun refreshCaptionLabel() {
+        val btn = captionButton ?: return
+        scope?.launch(Dispatchers.IO) {
+            val collapsed = runCatching {
+                com.portalpad.app.service.PortalPadAccessibilityService.instance?.captionCollapsedState()
+            }.getOrNull()
+            val label = when (collapsed) {
+                true -> "Expand window title bar"
+                false -> "Collapse window title bar"
+                null -> "Show or hide window title bar"
+            }
+            uiHandler.post { btn.contentDescription = label }
         }
     }
 
@@ -1525,13 +1821,22 @@ class TopWindowBarOverlay(
                     snap.tasks.count { isUserWindow(it) },
                     snap.hasMaximized,
                     session.windows.isNotEmpty(),
+                    snap.tasks.count {
+                        isUserWindow(it) && it.taskId != snap.maximizedId &&
+                            !freeform.isMaximizedPackage(it.packageName)
+                    },
                 )
             }.collect { state ->
-                val sig = "${state.count}|${state.hasMaximized}|${state.hasSession}"
+                val sig = "${state.count}|${state.hasMaximized}|${state.hasSession}|${state.maximizable}"
                 if (sig != lastSig) {
                     lastSig = sig
                     lastWinState = state
                     applyAvailability(state)
+                    // Window set changed - re-read the caption state too. Covers
+                    // the first window opening (attach-time read found no caption
+                    // nodes and left the neutral label; SH saw it stay neutral
+                    // until the first manual toggle).
+                    refreshCaptionLabel()
                 }
             }
         }
@@ -1544,7 +1849,17 @@ class TopWindowBarOverlay(
         val on = barGlyphColor()
         val off = (on and 0x00FFFFFF) or 0x4D000000
         controlAvailability.forEach { (btn, applies) ->
-            btn.setTextColor(if (applies(state)) on else off)
+            val color = if (applies(state)) on else off
+            btn.setTextColor(color)
+            // Icon-faced buttons: setTextColor does nothing to an ImageSpan's
+            // drawable, whose tint was set once at creation - so the drawn icons
+            // (unmaximize, title bar) stayed bright with zero windows open while
+            // every glyph beside them dimmed (SH field report, 2026-07-22).
+            // Re-tint the span drawables with the same color the glyphs get.
+            (btn.text as? android.text.Spanned)
+                ?.getSpans(0, btn.text.length, android.text.style.ImageSpan::class.java)
+                ?.forEach { span -> span.drawable.setTint(color) }
+            btn.invalidate()
         }
     }
 
@@ -1574,6 +1889,7 @@ class TopWindowBarOverlay(
         lastWinState = null
         controlAvailability = emptyList()
         hoveredButton = null
+        captionButton = null
         hideTooltip()
         confirmView?.let { runCatching { windowManager.removeView(it) } }
         confirmView = null; confirmParams = null; confirmButtons = emptyList()
@@ -1592,5 +1908,7 @@ class TopWindowBarOverlay(
     companion object {
         private const val TAG = "WindowControlBar"
         private const val MIN_WINDOW_PX = 320
+        /** Double-fire suppression window; see [debouncedClick]. */
+        private const val CLICK_DEBOUNCE_MS = 300L
     }
 }

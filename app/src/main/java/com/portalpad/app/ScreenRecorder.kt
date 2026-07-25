@@ -61,8 +61,16 @@ object ScreenRecorder {
     fun start(app: PortalPadApp) {
         if (_isRecording.value) return
         val mirror = com.portalpad.app.service.PortalPadForegroundService.activeVdMirror
-        if (mirror == null || app.externalDisplayId.value == null) {
-            toast(app, "Recording needs the glasses display connected")
+        if (app.externalDisplayId.value == null) {
+            toast(app, "Recording needs the external display connected")
+            return
+        }
+        if (mirror == null) {
+            // The recorder taps the GL mirror pipeline's frames; under System
+            // mirror there is no GL renderer to tap, so recording genuinely
+            // cannot run - say THAT, not a false claim about the display
+            // (SH hit this message with the display connected).
+            toast(app, "Recording is not available while System mirror is on. Turn off System mirror to record.")
             return
         }
         _isRecording.value = true

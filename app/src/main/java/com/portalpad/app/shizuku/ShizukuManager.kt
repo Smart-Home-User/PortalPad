@@ -80,10 +80,21 @@ class ShizukuManager(private val context: Context) : ElevatedAccess {
     override fun execShell(command: String): String {
         if (!isReady) throw IllegalStateException("Shizuku not ready")
         val process = newProcessReflect(arrayOf("sh", "-c", command), null, null)
-        val out = process.inputStream.bufferedReader().readText()
-        val err = process.errorStream.bufferedReader().readText()
-        process.waitFor()
-        return if (err.isBlank()) out else "$out\n$err"
+        return try {
+            // No input is ever written to these one-shot shell commands. Close
+            // stdin immediately, and close both readers deterministically after
+            // consuming them so RemoteProcess descriptors are not left for GC.
+            runCatching { process.outputStream.close() }
+            val out = process.inputStream.bufferedReader().use { it.readText() }
+            val err = process.errorStream.bufferedReader().use { it.readText() }
+            process.waitFor()
+            if (err.isBlank()) out else "$out\n$err"
+        } finally {
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { process.outputStream.close() }
+            runCatching { process.destroy() }
+        }
     }
 
     /**

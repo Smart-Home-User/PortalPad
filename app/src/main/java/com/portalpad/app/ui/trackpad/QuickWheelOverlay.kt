@@ -153,14 +153,23 @@ fun QuickWheelOverlay(
         // the fix is a real fallback pad rather than relying on the inset.
         val diagDensity = androidx.compose.ui.platform.LocalDensity.current
         val navBottomPx = WindowInsets.navigationBars.getBottom(diagDensity)
-        androidx.compose.runtime.LaunchedEffect(navBottomPx) {
-            android.util.Log.d("QuickWheel", "DIAG-INSET navBottomPx=$navBottomPx (Dialog window) fallback=$fallbackBottomInset")
-        }
         // The larger of the Dialog-resolved inset and the activity-measured
         // fallback: when the Dialog dispatches correctly nothing changes; when
         // it reads 0 (the clipping case) the fallback fills in.
         val dialogNavDp = with(diagDensity) { navBottomPx.toDp() }
         val bottomInset = if (dialogNavDp > fallbackBottomInset) dialogNavDp else fallbackBottomInset
+        // Log the resolved value AND which source won, so a "chips are clipped"
+        // report is answerable from one line. Reference case (v1.4, SM-S921U):
+        // the Dialog reported 0 while the system's own screenshot metadata said
+        // navigationBarHeight=126 / isNavigationBarVisible=true — i.e. dialog=0,
+        // fallback=48dp, source=fallback is the HEALTHY reading on this ROM.
+        androidx.compose.runtime.LaunchedEffect(navBottomPx, fallbackBottomInset) {
+            android.util.Log.d(
+                "QuickWheel",
+                "DIAG-INSET dialog=$dialogNavDp fallback=$fallbackBottomInset " +
+                    "applied=$bottomInset source=${if (dialogNavDp > fallbackBottomInset) "dialog" else "fallback"}",
+            )
+        }
         Box(
             Modifier
                 .fillMaxSize()

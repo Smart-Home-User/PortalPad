@@ -24,24 +24,15 @@ import kotlinx.coroutines.launch
 /**
  * Renders a custom mouse cursor as a system overlay on the [display].
  *
- * Architecture (modeled on a reference cursor overlay):
+ * The overlay window stays fixed at full-display size. Cursor motion updates
+ * only drawing coordinates inside that already-attached window and invalidates
+ * the small union of the old and new cursor bounds.
  *
- *  - The overlay window is TINY (32dp x 32dp by default) — only as big as
- *    the cursor icon itself. Anchored TOP|START so its position IS its
- *    top-left corner.
- *
- *  - On every cursor move, we update LayoutParams.x/y and call
- *    WindowManager.updateViewLayout. The window physically MOVES across
- *    the display; the View's content NEVER re-invalidates on motion.
- *
- * Why this matters: a previous implementation used a fullscreen overlay
- * window and invalidated the View on every cursor move. That triggered
- * Chrome's PopupWindow (address-bar suggestions, autocomplete, search
- * dropdowns) to dismiss the moment the cursor entered them — Chrome reads
- * continuous fullscreen-overlay redraws as "screen interaction" and
- * collapses anchor popups defensively. the reference implementation side-steps the problem by
- * keeping the overlay small and moving the window itself rather than
- * redrawing fullscreen content. We mirror that exactly.
+ * WindowManager.updateViewLayout is deliberately never used for motion. A
+ * 2026-07-20 Samsung trace showed that moving even a tiny accessibility overlay
+ * while the external IME was visible made WindowManager re-publish IME controls
+ * every frame. Those control changes coincided with native keyboard sessions
+ * being aborted or dismissed.
  *
  * Flags match a known-good set (792):
  *   FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_NO_LIMITS |
@@ -70,9 +61,6 @@ class CursorOverlay(
     // "Cursor smoothing" pref s as (1 - s): higher smoothing → lower alpha → more
     // glide. @Volatile since the pref collector and doFrame both touch it.
     @Volatile private var easeAlpha: Float = 1f
-    // Current cursor shape — the window is anchored differently for the arrow
-    // (hotspot at top-left) vs a resize glyph (centered on the point).
-    @Volatile private var currentType: CursorType = CursorType.ARROW
 
     /** True when the cursor window is currently attached. [show] swallows add
      *  failures (e.g. transient a11y-token invalidity on a fresh VD), so
@@ -83,16 +71,16 @@ class CursorOverlay(
     fun show() {
         if (cursorView != null) return
 
-        // Cursor window size. 32dp gives us a comfortable canvas for the
-        // arrow shape with a small shadow halo. the reference implementation uses 18dp; we go
-        // slightly larger because our arrow shape is taller.
+        // Logical cursor size used for diagnostics. The stationary host itself
+        // fills the display; drawing remains confined to this small footprint.
         val dm = displayContext.resources.displayMetrics
         sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 32f, dm)
             .toInt().coerceAtLeast(16)
 
         val view = CursorView(displayContext)
         val p = WindowManager.LayoutParams(
-            sizePx, sizePx,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             // Window type — TYPE_ACCESSIBILITY_OVERLAY (2032) when an
             // accessibility service is bound (a reference approach); falls
             // back to TYPE_APPLICATION_OVERLAY (2038). The accessibility
@@ -122,10 +110,8 @@ class CursorOverlay(
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            // Top-left anchor so x/y are absolute display coordinates.
+            // The window never moves; CursorView uses display-local coordinates.
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = 0
             // SOFT_INPUT_ADJUST_PAN — confirmed from a logcat trace.
             // Their cursor overlay's WindowManager.LayoutParams shows
             // `sim={adjust=pan}`. Without an explicit softInputMode, our
@@ -159,20 +145,23 @@ class CursorOverlay(
             windowManager.addView(view, p)
             cursorView = view
             params = p
-            Log.d(TAG, "Cursor overlay added on display ${display.displayId} (size=${sizePx}px type=${overlayHost.windowType} a11y=${overlayHost.isAccessibilityOverlay})")
+            Log.i(
+                TAG,
+                "DIAG-CURSOR stationary overlay added display=${display.displayId} " +
+                    "cursorSize=${sizePx}px type=${overlayHost.windowType} " +
+                    "a11y=${overlayHost.isAccessibilityOverlay}",
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to add cursor overlay", t)
             return
         }
 
-        // Observe cursor position. Each change moves the WINDOW via
-        // updateViewLayout — the view's content does not invalidate on
-        // motion, which is the whole point.
+        // Observe cursor position. Each change moves only the drawing inside the
+        // stationary window, with no WindowManager relayout.
         val s = CoroutineScope(Dispatchers.Main)
         scope = s
-        // Drive the cursor window move from the display's vsync via Choreographer,
-        // sampling the LATEST position once per frame — instead of updateViewLayout
-        // per StateFlow emission. The gesture thread updates the position StateFlow
+        // Drive cursor drawing from the display's vsync via Choreographer,
+        // sampling the LATEST position once per frame. The gesture thread updates the position StateFlow
         // rapidly; StateFlow conflates, so per-emission moves on the Main thread
         // sample the path coarsely and off-vsync (the visible "skip", worse on the
         // wide 3840 canvas where swipes are faster). One move per frame, freshest
@@ -222,9 +211,8 @@ class CursorOverlay(
         }
         s.launch {
             injector.cursorType.collect { type ->
-                currentType = type
                 view.setCursorType(type)
-                // Re-apply position so the centering offset takes effect at once,
+                // Re-apply the current point so the new shape is drawn at once,
                 // even if the cursor is momentarily still on the transition.
                 if (!lastAppliedX.isNaN()) moveTo(lastAppliedX, lastAppliedY)
             }
@@ -261,52 +249,12 @@ class CursorOverlay(
     }
 
     /**
-     * Diagnostic kill switch — when false, the cursor overlay window's
-     * position is never updated. The cursor remains visually frozen at
-     * its initial position. All other code paths (hover events, clicks,
-     * gesture recognizer) work normally.
-     *
-     * v0.17.34 set this false to isolate whether rapid updateViewLayout
-     * calls were the dropdown-dismiss cause. Result was inconclusive
-     * (dropdown still dismissed). The real cause was identified via
-     * an adb dump comparison: PortalPad put overlays on the
-     * PHYSICAL glasses display while Chrome ran on the VD — a cross-
-     * display split that breaks Chrome's PopupWindow. the reference implementation keeps
-     * everything on the VD. v0.17.35 fixes the architecture so overlays
-     * live on the VD; this switch can stay true.
-     *
-     *   true  — cursor follows finger as usual (default for production)
-     *   false — cursor window position frozen at startup
-     */
-    private val UPDATE_CURSOR_WINDOW = true
-
-    /**
-     * Moves the overlay window so the cursor's tip (drawn at the view's
-     * top-left) sits at display coordinates ([x], [y]).
+     * Moves only the cursor drawing. The WindowManager window remains fixed.
      */
     private fun moveTo(x: Float, y: Float) {
-        if (!UPDATE_CURSOR_WINDOW) {
-            // Diagnostic: hard-disable cursor window position updates so
-            // we can test whether rapid updateViewLayout calls on the
-            // physical-display overlay window are interfering with
-            // PopupWindow lifecycle on the VD.
-            return
-        }
         val view = cursorView ?: return
-        val p = params ?: return
         if (!view.isAttachedToWindow) return
-        // The arrow's "hotspot" (the pointer tip) is at the view's (0, 0), so the
-        // window's top-left IS the display coordinate. A resize glyph is drawn at
-        // the view's centre instead, so shift the window up-left by half its size
-        // to keep the glyph centered on the true point.
-        val off = if (currentType == CursorType.ARROW) 0 else sizePx / 2
-        p.x = x.toInt() - off
-        p.y = y.toInt() - off
-        try {
-            windowManager.updateViewLayout(view, p)
-        } catch (_: IllegalArgumentException) {
-            // View was concurrently removed; ignore.
-        }
+        view.moveTo(x, y)
     }
 
     fun dismiss() {
@@ -323,13 +271,13 @@ class CursorOverlay(
     }
 
     /**
-     * Custom view that paints the cursor at its own local (0, 0). Because
-     * the window itself is positioned via LayoutParams.x/y, the view only
-     * needs to draw the cursor shape relative to its top-left corner. It
-     * never repaints on motion — only on visibility change.
+     * Full-display host that paints the cursor at display-local coordinates.
+     * Motion invalidates only a small rectangle around the old and new points.
      */
     private class CursorView(context: Context) : View(context) {
         private var visible: Boolean = true
+        private var cursorX: Float = 0f
+        private var cursorY: Float = 0f
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = "#FFFFFFFF".toColorInt()
@@ -379,22 +327,36 @@ class CursorOverlay(
             invalidate()
         }
 
+        fun moveTo(x: Float, y: Float) {
+            if (cursorX == x && cursorY == y) return
+            val oldX = cursorX
+            val oldY = cursorY
+            cursorX = x
+            cursorY = y
+            val left = kotlin.math.floor(kotlin.math.min(oldX, x) - DIRTY_PAD_PX).toInt()
+            val top = kotlin.math.floor(kotlin.math.min(oldY, y) - DIRTY_PAD_PX).toInt()
+            val right = kotlin.math.ceil(kotlin.math.max(oldX, x) + DIRTY_PAD_PX).toInt()
+            val bottom = kotlin.math.ceil(kotlin.math.max(oldY, y) + DIRTY_PAD_PX).toInt()
+            invalidate(left, top, right, bottom)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (!visible) return
+            canvas.save()
+            canvas.translate(cursorX, cursorY)
             if (cursorType != CursorType.ARROW) {
                 if (cursorType == CursorType.MOVE) drawMove(canvas) else drawResize(canvas, cursorType)
+                canvas.restore()
                 return
             }
-            // Draw the arrow with its tip at the view's top-left (0, 0).
-            // The window position places this corner at the desired display
-            // coordinate. No invalidate() needed for cursor moves — only on
-            // visibility change.
+            // Draw the arrow with its tip at the translated cursor coordinate.
             buildArrowPath(arrowPath, 0f, 0f)
             buildArrowPath(shadowPath, 1.5f, 1.5f)
             canvas.drawPath(shadowPath, shadowPaint)
             canvas.drawPath(arrowPath, fillPaint)
             canvas.drawPath(arrowPath, outlinePaint)
+            canvas.restore()
         }
 
         /** Four-way move arrow — the "drag to move" cursor shown over a window's
@@ -414,11 +376,8 @@ class CursorOverlay(
             resizePath.moveTo(0f, len); resizePath.lineTo(head, len - head)
             resizePath.moveTo(0f, -len); resizePath.lineTo(-head, -len + head)
             resizePath.moveTo(0f, -len); resizePath.lineTo(head, -len + head)
-            canvas.save()
-            canvas.translate(width / 2f, height / 2f)
             canvas.drawPath(resizePath, resizeOutlinePaint)
             canvas.drawPath(resizePath, resizeStrokePaint)
-            canvas.restore()
         }
 
         /** Double-headed resize arrow, centered near the cursor point and rotated
@@ -441,7 +400,6 @@ class CursorOverlay(
             resizePath.moveTo(-len, 0f); resizePath.lineTo(-len + head, -head)
             resizePath.moveTo(-len, 0f); resizePath.lineTo(-len + head, head)
             canvas.save()
-            canvas.translate(width / 2f, height / 2f)
             canvas.rotate(angle)
             canvas.drawPath(resizePath, resizeOutlinePaint)
             canvas.drawPath(resizePath, resizeStrokePaint)
@@ -458,6 +416,10 @@ class CursorOverlay(
             path.lineTo(x + 9f, y + 17.5f)      // back up
             path.lineTo(x + 16f, y + 17.5f)     // top of notch
             path.close()                        // back to tip
+        }
+
+        companion object {
+            private const val DIRTY_PAD_PX = 40f
         }
     }
 

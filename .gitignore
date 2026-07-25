@@ -8,6 +8,12 @@ build/
 /captures
 .externalNativeBuild
 .cxx
+# Kotlin plugin build-session scratch, regenerated every build
+.kotlin/
+
+# Machine-local Claude settings. Deliberately NOT the whole .claude/ directory,
+# so a shared settings.json can be committed if one is ever added.
+.claude/settings.local.json
 
 # OS
 .DS_Store
@@ -22,6 +28,9 @@ keystore.properties
 
 # Built APK output (goes to GitHub Releases, not the repo)
 app/release/
+
+# Session handoff notes — internal, deliberately never published
+handoff.md
 
 # Keep the wrapper jar so checkouts can './gradlew' immediately
 !gradle/wrapper/gradle-wrapper.jar

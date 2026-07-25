@@ -25,9 +25,14 @@ class RootManager(private val context: Context) : ElevatedAccess {
         val process = ProcessBuilder("su", "-c", "id")
             .redirectErrorStream(true)
             .start()
-        val output = process.inputStream.bufferedReader().readText()
-        val finished = process.waitFor() == 0
-        finished && output.contains("uid=0")
+        try {
+            runCatching { process.outputStream.close() }
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            val finished = process.waitFor() == 0
+            finished && output.contains("uid=0")
+        } finally {
+            closeProcess(process)
+        }
     } catch (_: IOException) {
         false
     } catch (t: Throwable) {
@@ -72,9 +77,14 @@ class RootManager(private val context: Context) : ElevatedAccess {
         val process = ProcessBuilder("su", "-c", command)
             .redirectErrorStream(true)
             .start()
-        val output = process.inputStream.bufferedReader().readText()
-        process.waitFor()
-        return output
+        return try {
+            runCatching { process.outputStream.close() }
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            process.waitFor()
+            output
+        } finally {
+            closeProcess(process)
+        }
     }
 
     override fun startActivityOnDisplay(componentName: String, displayId: Int): Boolean {
@@ -95,6 +105,13 @@ class RootManager(private val context: Context) : ElevatedAccess {
 
     override fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
         execShell("am task resize $taskId $left $top $right $bottom")
+    }
+
+    private fun closeProcess(process: Process) {
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        runCatching { process.outputStream.close() }
+        runCatching { process.destroy() }
     }
 
     companion object { private const val TAG = "RootManager" }

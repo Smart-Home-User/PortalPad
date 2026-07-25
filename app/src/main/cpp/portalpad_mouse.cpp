@@ -78,14 +78,18 @@ Java_com_portalpad_app_service_NativeMouse_nativeStop(JNIEnv*, jobject) {
     g_stop = 1;
 }
 
-// Write one tagged 20-byte little-endian record {int32 type, a, b, c, d} to the
-// pipe. type 0 = mouse {dx, dy, buttons, wheel}; type 1 = key {linuxKeycode,
-// down, 0, 0}. Returns false if the reader closed the pipe (EPIPE) so the caller
-// can end the loop cleanly. The mouse PAYLOAD is byte-identical to before — only
-// a leading type tag is prepended — so the existing mouse path is unaffected.
-static bool writeRecord(int writeFd, const int32_t rec[5]) {
+// Write one tagged 24-byte little-endian record {int32 type, a, b, c, d, e} to
+// the pipe. type 0 = mouse {dx, dy, buttons, wheel, hwheel}; type 1 = key
+// {linuxKeycode, down, 0, 0, 0}. Returns false if the reader closed the pipe
+// (EPIPE) so the caller can end the loop cleanly.
+//
+// SIZE IS SHARED WITH THE KOTLIN READER. BluetoothMouseController reads a fixed
+// buffer of exactly this many bytes, so the two must change together — a
+// mismatch does not fail loudly, it silently slides every field by one and dx
+// starts arriving as dy.
+static bool writeRecord(int writeFd, const int32_t rec[6]) {
     const char* p = (const char*) rec;
-    size_t left = sizeof(int32_t) * 5;
+    size_t left = sizeof(int32_t) * 6;
     while (left > 0) {
         ssize_t w = write(writeFd, p, left);
         if (w < 0) {
@@ -105,7 +109,7 @@ JNIEXPORT jint JNICALL
 Java_com_portalpad_app_service_NativeMouse_nativeRunLoop(JNIEnv*, jobject, jint fd, jint writeFd) {
     g_stop = 0;
 
-    int32_t dx = 0, dy = 0, wheel = 0;
+    int32_t dx = 0, dy = 0, wheel = 0, hwheel = 0;
     int32_t buttons = 0;       // bit0 left, bit1 right, bit2 middle
     int32_t lastButtons = 0;
     bool pending = false;      // any REL/button change since last SYN
@@ -138,6 +142,11 @@ Java_com_portalpad_app_service_NativeMouse_nativeRunLoop(JNIEnv*, jobject, jint 
                 if (e.code == REL_X)      { dx += e.value; pending = true; }
                 else if (e.code == REL_Y) { dy += e.value; pending = true; }
                 else if (e.code == REL_WHEEL) { wheel += e.value; pending = true; }
+                // Horizontal wheel. Trackpad-style devices translate a TWO-FINGER
+                // sideways swipe into this in firmware, so it is the only signal
+                // that a second finger moved left or right. It was being dropped
+                // entirely, which is why sideways swipes did nothing at all.
+                else if (e.code == REL_HWHEEL) { hwheel += e.value; pending = true; }
             } else if (e.type == EV_KEY) {
                 int bit = -1;
                 if (e.code == BTN_LEFT)        bit = 0;
@@ -153,17 +162,17 @@ Java_com_portalpad_app_service_NativeMouse_nativeRunLoop(JNIEnv*, jobject, jint 
                     // immediately as a tagged key record so the app can map it to an
                     // Android keycode and inject it on the external display.
                     // value: 1=down, 2=autorepeat (treated as down), 0=up.
-                    int32_t krec[5] = { 1, (int32_t) e.code, (e.value != 0) ? 1 : 0, 0, 0 };
+                    int32_t krec[6] = { 1, (int32_t) e.code, (e.value != 0) ? 1 : 0, 0, 0, 0 };
                     if (!writeRecord(writeFd, krec)) return 0;
                 }
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
-                if (pending && (dx || dy || wheel || buttons != lastButtons)) {
-                    // type 0 = mouse; payload {dx,dy,buttons,wheel} unchanged.
-                    int32_t rec[5] = { 0, dx, dy, buttons, wheel };
+                if (pending && (dx || dy || wheel || hwheel || buttons != lastButtons)) {
+                    // type 0 = mouse; payload {dx, dy, buttons, wheel, hwheel}.
+                    int32_t rec[6] = { 0, dx, dy, buttons, wheel, hwheel };
                     if (!writeRecord(writeFd, rec)) return 0;
                 }
                 lastButtons = buttons;
-                dx = dy = wheel = 0;
+                dx = dy = wheel = hwheel = 0;
                 pending = false;
             }
         }

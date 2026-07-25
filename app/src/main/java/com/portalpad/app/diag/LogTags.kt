@@ -38,6 +38,7 @@ internal object LogTags {
             "NavButtonsOverlay:V NotifListener:V NotifPanel:V PhoneExitBands:V " +
             "OverlayHost:V QuickWheel:V " +
             "PortalPadA11y:V PortalPadDisplayDiag:V PortalPadFgService:V " +
+            "PortalPadNativeKb:V PortalPadExtKb:V PortalPadFloatKb:V " +
             "PortalPadRelay:V PortalPadRestore:V PortalPadSleep:V QuickSettings:V " +
             "RestoreCover:V RootClickBackend:V RootManager:V RootShellService:V " +
             "ScreenRecorder:V Screenshot:V SearchOverlay:V ShellUserService:V " +

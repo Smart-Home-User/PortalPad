@@ -538,6 +538,36 @@ class DockOverlay(
                         restoreScope.launch { runCatching { app.prefs.setLastForegroundApp(entry) } }
                     }
                     launchFromDock(app, component)
+                } else {
+                    // Shizuku/root down but the app-owned session is alive (SH):
+                    // launching on our OWN virtual display needs no privilege -
+                    // the same ActivityOptions fallback the trackpad's Home/Back
+                    // actions use. Plain full-display launch: freeform/cascade
+                    // placement needs the shell, so it is skipped here.
+                    runCatching {
+                        val intent = if (entry.isActivity) {
+                            android.content.Intent().setComponent(
+                                android.content.ComponentName.unflattenFromString(component)
+                                    ?: return@runCatching,
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        } else {
+                            app.packageManager.getLaunchIntentForPackage(entry.packageName)
+                                ?.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                ?: return@runCatching
+                        }
+                        val opts = android.app.ActivityOptions.makeBasic()
+                            .setLaunchDisplayId(display.displayId).toBundle()
+                        app.startActivity(intent, opts)
+                        Log.d(TAG, "dock launch via ActivityOptions (no privilege): $component")
+                    }.onFailure { Log.w(TAG, "privilege-less dock launch failed", it) }
+                }
+            },
+            onNewWindowEntry = { entry ->
+                val component = if (entry.isActivity) "${entry.packageName}/${entry.componentName}"
+                else app.packageManager.getLaunchIntentForPackage(entry.packageName)
+                    ?.component?.flattenToString()
+                if (component != null && app.access.isReady) {
+                    launchNewWindowFromDock(app, component)
                 }
             },
             onOpenSearch = { launchPhoneSearch(startVoice = false) },
@@ -813,6 +843,39 @@ class DockOverlay(
      * shell calls are run off the main thread. Otherwise it falls back to the
      * normal fullscreen launch on the display.
      */
+    /** "New window" from the icon long-press menu: [launchFromDock]'s window branch
+     *  with forceNewTask - and WITHOUT the focus-if-running check, which exists to
+     *  stop plain taps demoting a running window; here a second instance is the
+     *  entire point. Only reachable for apps declaring the multi-instance property
+     *  (DockBar gates the row). The window cap still applies - launchFreeform
+     *  enforces it, so the second window counts and the limit popup still fires. */
+    private fun launchNewWindowFromDock(app: PortalPadApp, component: String) {
+        app.markExternalLaunch()
+        val metrics = android.util.DisplayMetrics().also {
+            @Suppress("DEPRECATION") display.getRealMetrics(it)
+        }
+        val bounds = com.portalpad.app.data.WindowBounds.cascade(
+            app.freeform.nextLaunchIndex(),
+            metrics.widthPixels, metrics.heightPixels,
+        )
+        Thread {
+            val ok = app.freeform.launchFreeform(
+                component, display.displayId, bounds, forceNewTask = true,
+            )
+            if (!ok) {
+                val max = runCatching {
+                    runBlocking {
+                        app.prefs.int(
+                            com.portalpad.app.data.PreferencesRepository.Keys.MAX_WINDOWS, 5,
+                        ).first()
+                    }
+                }.getOrDefault(5)
+                Log.d(TAG, "launchNewWindowFromDock blocked (cap) → window-limit for disp ${display.displayId}")
+                mainHandler.post { showWindowLimitManager(app, max) }
+            }
+        }.start()
+    }
+
     private fun launchFromDock(app: PortalPadApp, component: String) {
         app.markExternalLaunch()
         val desktop = runCatching {
@@ -842,6 +905,28 @@ class DockOverlay(
                 metrics.widthPixels, metrics.heightPixels,
             )
             Thread {
+                // Already running on this display? FOCUS it, do not relaunch.
+                // launchFreeform on a live task demotes it to freeform and resizes
+                // it to fresh cascade bounds - so dock re-tap visibly UN-MAXIMIZED
+                // a maximized window - and since none of the maximize bookkeeping
+                // (maximizedTaskId / maximizedPackages) is cleared on that path,
+                // Maximize stayed grey and Unmaximize stayed bright afterwards
+                // (SH field report, 2026-07-22). Taskbar convention: re-tap means
+                // bring to front with whatever state the window already has. The
+                // check lives HERE, not in launchFreeform, because other callers
+                // (session restore) legitimately re-bound running tasks.
+                val pkg = component.substringBefore('/')
+                val existing = runCatching {
+                    app.freeform.listTasks(display.displayId)
+                }.getOrDefault(emptyList()).firstOrNull { it.packageName == pkg }
+                if (existing != null) {
+                    Log.d(
+                        TAG,
+                        "launchFromDock: $pkg already running (task ${existing.taskId}) → focus, no relaunch",
+                    )
+                    runCatching { app.freeform.focus(existing.taskId) }
+                    return@Thread
+                }
                 val ok = app.freeform.launchFreeform(component, display.displayId, bounds)
                 if (!ok) {
                     // launchFreeform returns false when the window cap was hit (its

@@ -107,6 +107,8 @@ class RootClickBackend(private val context: Context) : BoundShellBackend {
         svcCall { it.injectPointer(action, x, y, displayId, source, buttonState, downTime); true }
     override fun setImePolicy(displayId: Int, policy: Int): Boolean = svcCall { it.setDisplayImePolicy(displayId, policy) }
     override fun showImeOnFocusedEditor(): Boolean = svcCall { it.showImeOnFocusedEditor() }
+    override fun hideImeFromServer(): Boolean = svcCall { it.hideImeFromServer() }
+    override fun isImeShown(): Boolean = svcCall { it.isImeShown() }
     override fun setShouldShowSystemDecors(displayId: Int, enabled: Boolean): Boolean =
         svcCall { it.setShouldShowSystemDecors(displayId, enabled) }
 
@@ -150,6 +152,12 @@ class RootClickBackend(private val context: Context) : BoundShellBackend {
         svcCall("<not bound>") { it.startLayerStackMirror(glassesDisplayId, vdDisplayId) }
     override fun stopLayerStackMirror(glassesDisplayId: Int): String =
         svcCall("<not bound>") { it.stopLayerStackMirror(glassesDisplayId) }
+    override fun setMirrorProjection(
+        glassesDisplayId: Int, srcW: Int, srcH: Int,
+        dstLeft: Int, dstTop: Int, dstRight: Int, dstBottom: Int,
+    ): String = svcCall("<not bound>") {
+        it.setMirrorProjection(glassesDisplayId, srcW, srcH, dstLeft, dstTop, dstRight, dstBottom)
+    }
     override fun sampleDisplayFps(displayId: Int): Float =
         svcCall(-1f) { it.sampleDisplayFps(displayId) }
 
@@ -158,8 +166,16 @@ class RootClickBackend(private val context: Context) : BoundShellBackend {
         svcCall<android.os.ParcelFileDescriptor?>(null) { it.streamLogcat(filter) }
     override fun stopLogcatStream() { svcCall { it.stopLogcatStream(); true } }
 
-    override fun startMouseCapture(grab: Boolean, nativeLibDir: String?, writeEnd: android.os.ParcelFileDescriptor): String =
-        svcCall("ERR not-bound") { it.startMouseCapture(grab, nativeLibDir, writeEnd) }
+    override fun startMouseCapture(
+        grab: Boolean,
+        nativeLibDir: String?,
+        preferName: String?,
+        writeEnd: android.os.ParcelFileDescriptor,
+    ): String =
+        svcCall("ERR not-bound") { it.startMouseCapture(grab, nativeLibDir, preferName, writeEnd) }
+
+    override fun listPointerDevices(): String =
+        svcCall("") { it.listPointerDevices() }
     override fun stopMouseCapture() { svcCall { it.stopMouseCapture(); true } }
 
     override fun injectScroll(x: Float, y: Float, vScroll: Float, hScroll: Float, displayId: Int) {

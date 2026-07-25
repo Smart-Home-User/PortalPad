@@ -59,15 +59,27 @@ class MediaController(private val context: Context) {
     // ─────────────────────────── volume (no permission) ───────────────────────────
 
     fun volumeUp() {
-        audioManager.adjustStreamVolume(
-            AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI,
-        )
+        val stream = AudioManager.STREAM_MUSIC
+        val before = runCatching { audioManager.getStreamVolume(stream) }.getOrDefault(-1)
+        val ok = runCatching {
+            audioManager.adjustStreamVolume(
+                stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI,
+            )
+        }.isSuccess
+        val after = runCatching { audioManager.getStreamVolume(stream) }.getOrDefault(-1)
+        Log.i(TAG, "DIAG-VOLUME action=UP ok=$ok before=$before after=$after")
     }
 
     fun volumeDown() {
-        audioManager.adjustStreamVolume(
-            AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI,
-        )
+        val stream = AudioManager.STREAM_MUSIC
+        val before = runCatching { audioManager.getStreamVolume(stream) }.getOrDefault(-1)
+        val ok = runCatching {
+            audioManager.adjustStreamVolume(
+                stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI,
+            )
+        }.isSuccess
+        val after = runCatching { audioManager.getStreamVolume(stream) }.getOrDefault(-1)
+        Log.i(TAG, "DIAG-VOLUME action=DOWN ok=$ok before=$before after=$after")
     }
 
     /**
@@ -88,6 +100,7 @@ class MediaController(private val context: Context) {
         volumeExecutor.execute {
             try {
                 val stream = AudioManager.STREAM_MUSIC
+                val before = audioManager.getStreamVolume(stream)
                 val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
                 val level = (pct.coerceIn(0, 100) * max + 50) / 100   // round to nearest step
                 // Unmute first if needed, so dragging up from a muted state
@@ -96,6 +109,12 @@ class MediaController(private val context: Context) {
                     runCatching { audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) }
                 }
                 audioManager.setStreamVolume(stream, level.coerceIn(0, max), 0)
+                val after = audioManager.getStreamVolume(stream)
+                Log.i(
+                    TAG,
+                    "DIAG-VOLUME action=SET_PCT requested=${pct.coerceIn(0, 100)} " +
+                        "before=$before target=${level.coerceIn(0, max)} after=$after max=$max",
+                )
             } catch (t: Throwable) {
                 Log.w(TAG, "setVolumePct failed", t)
             }
@@ -118,6 +137,7 @@ class MediaController(private val context: Context) {
      */
     fun mute() {
         val stream = AudioManager.STREAM_MUSIC
+        val before = audioManager.getStreamVolume(stream)
         val isMuted = audioManager.isStreamMute(stream) || audioManager.getStreamVolume(stream) == 0
         if (isMuted) {
             // Unmute. Prefer restoring our saved level. If we don't have one,
@@ -138,7 +158,21 @@ class MediaController(private val context: Context) {
             preMuteVolume = audioManager.getStreamVolume(stream)
             audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
         }
+        val after = runCatching { audioManager.getStreamVolume(stream) }.getOrDefault(-1)
+        val mutedAfter = runCatching { audioManager.isStreamMute(stream) }.getOrDefault(after == 0)
+        Log.i(
+            TAG,
+            "DIAG-VOLUME action=${if (isMuted) "UNMUTE" else "MUTE"} " +
+                "before=$before after=$after mutedAfter=$mutedAfter",
+        )
     }
+
+    /** Current media volume as 0-100, for UI (quick-settings volume pill). */
+    fun volumePct(): Int = runCatching {
+        val stream = AudioManager.STREAM_MUSIC
+        val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+        (audioManager.getStreamVolume(stream) * 100) / max
+    }.getOrDefault(0)
 
     /** Current muted state — for UI to reflect the toggle accurately. */
     fun isMuted(): Boolean {

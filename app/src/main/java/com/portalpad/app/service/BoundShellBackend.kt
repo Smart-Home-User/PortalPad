@@ -55,6 +55,12 @@ interface BoundShellBackend {
      *  Best-effort; reachability varies by Android version. */
     fun showImeOnFocusedEditor(): Boolean
 
+    /** Hide the current soft keyboard from system_server without an editor token. */
+    fun hideImeFromServer(): Boolean
+
+    /** True when a soft keyboard is on screen (native-keyboard verification). */
+    fun isImeShown(): Boolean
+
     // ─── Display promotion (experimental app-owned VD path) ──────────────
     /** Promote an app-owned display so it can host other apps' activities +
      *  system decorations. Best-effort; needs the privileged process. */
@@ -112,6 +118,15 @@ interface BoundShellBackend {
     fun startLayerStackMirror(glassesDisplayId: Int, vdDisplayId: Int): String
     fun stopLayerStackMirror(glassesDisplayId: Int): String
 
+    /** Scale/position the mirrored picture inside the panel via a compositor
+     *  display projection (screen size / Side Mode under system mirror).
+     *  DRM-safe: the frames never leave SurfaceFlinger. A full-rect dst
+     *  (0,0,srcW,srcH) is the identity/reset. */
+    fun setMirrorProjection(
+        glassesDisplayId: Int, srcW: Int, srcH: Int,
+        dstLeft: Int, dstTop: Int, dstRight: Int, dstBottom: Int,
+    ): String
+
     /** Best-effort delivered-fps for a display from SurfaceFlinger frame stats
      *  (system-mirror Performance overlay). Non-positive when unavailable. */
     fun sampleDisplayFps(displayId: Int): Float
@@ -126,7 +141,15 @@ interface BoundShellBackend {
     // ─── Physical mouse capture (Phase 1) ───────────────────────────────
     /** Start privileged evdev capture; deltas are written to [writeEnd].
      *  Returns a status string (device + grab result), or "ERR ..." on failure. */
-    fun startMouseCapture(grab: Boolean, nativeLibDir: String?, writeEnd: ParcelFileDescriptor): String
+    fun startMouseCapture(
+        grab: Boolean,
+        nativeLibDir: String?,
+        preferName: String?,
+        writeEnd: ParcelFileDescriptor,
+    ): String
     /** Stop the native read loop, ungrab, and close the device. */
     fun stopMouseCapture()
+    /** Pointer devices present, for the device picker. "eventN<TAB>name"
+     *  lines plus a trailing "OTHER<TAB>n" count of non-pointer devices. */
+    fun listPointerDevices(): String
 }

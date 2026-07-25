@@ -1,6 +1,7 @@
 package com.portalpad.app.ui.trackpad
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,6 +56,11 @@ fun PermissionConsentDialog(request: PermConsentRequest, onClose: () -> Unit) {
         mutableStateListOf<Boolean>().apply { repeat(request.groups.size) { add(true) } }
     }
     AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         onDismissRequest = {
             request.onDismissed()
             onClose()

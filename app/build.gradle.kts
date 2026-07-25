@@ -17,13 +17,17 @@ plugins {
 android {
     namespace = "com.portalpad.app"
     compileSdk = 35
+    // Pin the stable installed NDK. Leaving this implicit makes AGP enumerate
+    // every side-by-side folder; an installed preview NDK can make its Windows
+    // locator crash during configuration before compilation begins.
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.portalpad.app"
         minSdk = 30
         targetSdk = 34
-        versionCode = 140
-        versionName = "1.4-beta"
+        versionCode = 150
+        versionName = "1.5-beta"
         // Compile timestamp for the update checker's same-tag heuristic: when
         // the installed versionName equals GitHub's latest tag but the release
         // asset carries no sha256 digest, a release published AFTER this build
@@ -39,17 +43,19 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file(keystoreProperties["storeFile"] as String)
-            storePassword = keystoreProperties["storePassword"] as String
-            keyAlias = keystoreProperties["keyAlias"] as String
-            keyPassword = keystoreProperties["keyPassword"] as String
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
             // Keep minify OFF — R8/minify strips/renames the @hide APIs reached via
             // reflection, which breaks the privileged ShellUserService paths.
             isMinifyEnabled = false
@@ -83,6 +89,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
     packaging {
@@ -92,6 +99,10 @@ android {
         // can reliably dlopen it across the process boundary.
         jniLibs { useLegacyPackaging = true }
     }
+}
+
+if (!keystorePropertiesFile.exists()) {
+    logger.lifecycle("No keystore.properties found; release APK will be unsigned.")
 }
 
 dependencies {

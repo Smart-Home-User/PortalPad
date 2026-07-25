@@ -3,6 +3,7 @@ package com.portalpad.app.ui.trackpad
 import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -240,6 +241,11 @@ fun AppDrawerSheet(
     // Per-app action chooser: Launch now, or add to the dock.
     chosen?.let { item ->
         AlertDialog(
+            modifier = Modifier.border(
+                1.dp,
+                com.portalpad.app.ui.theme.AbPrimaryDim,
+                androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+            ),
             onDismissRequest = { chosen = null },
             containerColor = AbSurfaceElevated,
             title = { Text(item.label, color = AbOnSurface) },

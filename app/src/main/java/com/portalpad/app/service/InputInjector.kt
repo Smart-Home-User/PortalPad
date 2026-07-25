@@ -108,6 +108,8 @@ class InputInjector(
             // display — next HOVER_MOVE will re-issue HOVER_ENTER on the new
             // display via the hoverActive flag check.
             hoverActive = false
+            cachedInputMethodBounds = emptyList()
+            lastInputMethodBoundsAt = 0L
             Log.d(TAG, "displayId change $old → $value")
             refreshDisplayMetrics()
             runCatching { repinImePolicy(aggressive = false) }
@@ -193,6 +195,36 @@ class InputInjector(
     @Volatile private var cachedHandles: List<CaptionHandle> = emptyList()
     // Tap-only caption controls (window buttons + any open handle menu) to keep drag off.
     @Volatile private var cachedButtonRects: List<android.graphics.Rect> = emptyList()
+    /**
+     * Drag strip of the external-display keyboard, in screen coords, or null when
+     * that keyboard is hidden. Published by the overlay itself on show, move and
+     * dismiss.
+     *
+     * The strip doubles as the keyboard's title bar — buttons on it, draggable
+     * between them — and a MOVE cursor is the strongest available signal that it
+     * can be grabbed, because it appears exactly when the pointer is somewhere
+     * draggable. Checked before window geometry: the keyboard floats above every
+     * app window, so whatever is underneath must not win.
+     */
+    @Volatile var extKeyboardDragRect: android.graphics.Rect? = null
+
+    /**
+     * FULL bounds of the external-display keyboard, or null when hidden.
+     *
+     * The keyboard floats above every app window, so while the pointer is over it
+     * NOTHING underneath may decide the cursor. Publishing only the drag strip was
+     * not enough: over the rest of the keys the resolver kept reading the window
+     * beneath and drew resize arrows near its edges — a resize cursor for a window
+     * the user cannot even see at that point, and one that would have engaged a
+     * real resize on click.
+     */
+    @Volatile var extKeyboardBounds: android.graphics.Rect? = null
+
+    /** True while the keyboard's grab bar is being held. Forces MOVE for the whole
+     *  gesture: the bar travels with the window, so the pointer leaves its rect
+     *  instantly and the cursor would otherwise flicker back to an arrow the
+     *  moment the drag started. */
+    @Volatile var extKeyboardDragging: Boolean = false
     // When ANY clickable (collapsed-pill) handle was last seen. While this memory is
     // fresh, an empty handle list means "the pill's node transiently vanished"
     // (SystemUI rebuilds the caption decor for a few seconds after pill
@@ -207,6 +239,11 @@ class InputInjector(
     // log: five for five unintended window drags, all from a pill press with
     // the menu open, an aiming pause, then movement toward the item).
     @Volatile private var cachedMenuOpen = false
+    // Visible TYPE_INPUT_METHOD rectangles on the external display. A system
+    // keyboard occludes the app below it, so cursor and press-time window-grab
+    // logic must use this same topmost-region model.
+    @Volatile private var cachedInputMethodBounds: List<android.graphics.Rect> = emptyList()
+    @Volatile private var lastInputMethodBoundsAt = 0L
     // When the handle rects last came back NON-empty. Used to hold the last good
     // rects across a transient empty (the pill menu opening/closing briefly drops
     // the caption_handle node) so the MOVE zone does not flicker to a resize edge.
@@ -253,6 +290,30 @@ class InputInjector(
             Thread(r, "portalpad-resize-scan").apply { isDaemon = true }
         }
 
+    private fun refreshInputMethodBounds(force: Boolean = false) {
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastInputMethodBoundsAt < IME_BOUNDS_CACHE_TTL_MS) return
+        lastInputMethodBoundsAt = now
+        val fresh = runCatching {
+            PortalPadAccessibilityService.instance?.inputMethodBounds(displayId)
+        }.getOrNull().orEmpty()
+        if (fresh != cachedInputMethodBounds) {
+            cachedInputMethodBounds = fresh
+            Log.i(
+                TAG,
+                "DIAG-IME-OCCLUSION disp=$displayId bounds=" +
+                    fresh.joinToString(prefix = "[", postfix = "]") { it.toShortString() },
+            )
+        }
+    }
+
+    private fun cursorOccludedByInputMethod(refresh: Boolean = false): Boolean {
+        refreshInputMethodBounds(force = refresh)
+        val x = cursorX.toInt()
+        val y = cursorY.toInt()
+        return cachedInputMethodBounds.any { it.contains(x, y) }
+    }
+
     /** On cursor move, if it's hovering a resizable freeform window's edge/corner,
      *  switch the cursor to the matching resize glyph. Gated so it's never a dead
      *  affordance: desktop mode on, a resize drag can actually land (trusted VD +
@@ -265,13 +326,14 @@ class InputInjector(
     fun handlePressDiag(): String {
         val x = cursorX
         val y = cursorY
+        val imeOccluded = cursorOccludedByInputMethod(refresh = true)
         val handles = cachedHandles
         val onHandleNow = handles.any { h ->
             h.clickable &&
                 x >= h.rect.left - PILL_OUT && x <= h.rect.right + PILL_OUT &&
                 y >= h.rect.top - PILL_OUT && y <= h.rect.bottom
         }
-        return "type=${_cursorType.value} onCaptionFlow=${_onCaption.value} " +
+        return "type=${_cursorType.value} imeOccluded=$imeOccluded onCaptionFlow=${_onCaption.value} " +
             "onHandleNow=$onHandleNow cur=${x.toInt()},${y.toInt()} rects=${handles.size}"
     }
 
@@ -280,6 +342,7 @@ class InputInjector(
      *  set if the cache was momentarily empty — fixes both the stale-flow grab loss and
      *  the empty-cache fall-through to resize. */
     fun pressOnHandleNow(): Boolean {
+        if (cursorOccludedByInputMethod(refresh = true)) return false
         // Pill is TAP-ONLY while its menu is open — the next press there is
         // "move the cursor to a menu item", not "drag the window" (field log:
         // five of five unintended drags were exactly this).
@@ -317,6 +380,7 @@ class InputInjector(
      *  dragged from the caption's far-right icons). The gesture layer uses
      *  this to refuse ANY drag engage on the buttons: taps only. */
     fun pressOnButtonNow(): Boolean {
+        if (cursorOccludedByInputMethod(refresh = true)) return false
         val x = cursorX
         val y = cursorY
         return cachedButtonRects.any { r ->
@@ -325,6 +389,14 @@ class InputInjector(
     }
 
     private fun updateResizeCursor() {
+        // The native keyboard is the topmost interactive surface. Do this
+        // before widget/freeform geometry so no covered window can leak a
+        // resize or move cursor through it.
+        if (cursorOccludedByInputMethod()) {
+            if (_cursorType.value != CursorType.ARROW) _cursorType.value = CursorType.ARROW
+            if (_onCaption.value) _onCaption.value = false
+            return
+        }
         // Widget-overlay EDIT mode: the layer sits above every window, so its
         // published rects win over freeform task edges — and they're deliberately
         // NOT gated on desktop mode (the layer works regardless of it).
@@ -477,7 +549,27 @@ class InputInjector(
             b.right >= displayWidth - 2 && b.bottom >= displayHeight - 2
         var type = CursorType.ARROW
         var onCap = false
-        if (onPill) {
+        val kbDrag = extKeyboardDragRect
+        val kbAll = extKeyboardBounds
+        val overKeyboard = kbAll != null &&
+            cursorX >= kbAll.left && cursorX <= kbAll.right &&
+            cursorY >= kbAll.top && cursorY <= kbAll.bottom
+        if (extKeyboardDragging) {
+            // Held: stay MOVE wherever the pointer has got to.
+            type = CursorType.MOVE
+        } else if (kbDrag != null &&
+            cursorX >= kbDrag.left && cursorX <= kbDrag.right &&
+            cursorY >= kbDrag.top && cursorY <= kbDrag.bottom
+        ) {
+            // Drag strip: MOVE, and it wins over anything beneath.
+            type = CursorType.MOVE
+        } else if (overKeyboard) {
+            // Anywhere else on the keyboard: plain ARROW. Skipping the window
+            // geometry below is the point — it would otherwise resolve resize
+            // edges from whatever window happens to sit under the keys, and
+            // onCap stays false so a click can't engage a caption drag either.
+            type = CursorType.ARROW
+        } else if (onPill) {
             // Mini green bar → MOVE + drag.
             type = CursorType.MOVE
             onCap = true
@@ -543,6 +635,139 @@ class InputInjector(
      */
     @Volatile var suppressImeRepin: Boolean = false
 
+    // One owner for every Relay -> native transition. The Relay window and the
+    // returning Trackpad window detach/resume in either order on Samsung; route
+    // restoration is committed only after (a) the dying Relay window is gone
+    // and (b) Trackpad has cleared its old phone-side requested-visible state.
+    // A serial rejects delayed callbacks from an older Relay instance.
+    private val nativeImeSessionLock = Any()
+    private var nativeImeSessionSerial = 0L
+    @Volatile private var activeRelayImeSession = 0L
+    private data class PendingNativeImeHandoff(
+        val token: Long,
+        val relaySession: Long,
+        val restoreExternal: Boolean,
+        var relayDetached: Boolean = false,
+        var phoneHostCleared: Boolean = false,
+    )
+    private var pendingNativeImeHandoff: PendingNativeImeHandoff? = null
+
+    fun beginRelayImeSession(): Long {
+        val session = synchronized(nativeImeSessionLock) {
+            nativeImeSessionSerial += 1L
+            activeRelayImeSession = nativeImeSessionSerial
+            pendingNativeImeHandoff = null
+            activeRelayImeSession
+        }
+        setRelayImeMode(true)
+        Log.i(TAG, "DIAG-IME-SESSION relay begin session=$session")
+        return session
+    }
+
+    fun resumeRelayImeSession(session: Long): Boolean {
+        val current = synchronized(nativeImeSessionLock) {
+            activeRelayImeSession == session && pendingNativeImeHandoff == null
+        }
+        if (current) setRelayImeMode(true)
+        else Log.i(TAG, "DIAG-IME-SESSION stale relay resume ignored session=$session")
+        return current
+    }
+
+    fun pauseRelayImeSession(session: Long) {
+        val current = synchronized(nativeImeSessionLock) {
+            activeRelayImeSession == session && pendingNativeImeHandoff == null
+        }
+        if (current) setRelayImeMode(false)
+    }
+
+    fun isRelayImeSessionActive(session: Long): Boolean =
+        synchronized(nativeImeSessionLock) {
+            activeRelayImeSession == session && pendingNativeImeHandoff == null
+        }
+
+    fun beginRelayImeTeardown(session: Long, restoreExternal: Boolean): Long {
+        var releaseRelayPolicy = false
+        val token = synchronized(nativeImeSessionLock) {
+            pendingNativeImeHandoff?.takeIf { it.relaySession == session }?.token
+                ?: if (activeRelayImeSession == session) {
+                    activeRelayImeSession = 0L
+                    nativeImeSessionSerial += 1L
+                    PendingNativeImeHandoff(
+                        token = nativeImeSessionSerial,
+                        relaySession = session,
+                        restoreExternal = restoreExternal,
+                    ).also {
+                        pendingNativeImeHandoff = it
+                        releaseRelayPolicy = true
+                    }.token
+                } else {
+                    0L
+                }
+        }
+        if (releaseRelayPolicy) setRelayImeMode(false)
+        if (token != 0L) {
+            Log.i(
+                TAG,
+                "DIAG-IME-SESSION relay teardown session=$session handoff=$token " +
+                    "restoreExternal=$restoreExternal",
+            )
+        }
+        return token
+    }
+
+    fun markRelayWindowDetached(handoffToken: Long) {
+        if (handoffToken == 0L) return
+        synchronized(nativeImeSessionLock) {
+            pendingNativeImeHandoff?.takeIf { it.token == handoffToken }?.relayDetached = true
+        }
+        Log.i(TAG, "DIAG-IME-SESSION relay detached handoff=$handoffToken")
+        completeNativeImeHandoffIfReady(handoffToken)
+        // Lifecycle callbacks should provide both halves. This bounded fallback
+        // prevents an Activity teardown edge case from stranding the selected
+        // route; the serial still makes it impossible for an old Relay to win.
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            { completeNativeImeHandoffIfReady(handoffToken, allowMissingHost = true) },
+            NATIVE_IME_HANDOFF_FALLBACK_MS,
+        )
+    }
+
+    fun markPhoneImeHostClearedAfterRelay(): Long {
+        val token = synchronized(nativeImeSessionLock) {
+            pendingNativeImeHandoff?.also { it.phoneHostCleared = true }?.token ?: 0L
+        }
+        if (token != 0L) {
+            Log.i(TAG, "DIAG-IME-SESSION phone host cleared handoff=$token")
+            completeNativeImeHandoffIfReady(token)
+        }
+        return token
+    }
+
+    private fun completeNativeImeHandoffIfReady(
+        handoffToken: Long,
+        allowMissingHost: Boolean = false,
+    ) {
+        val routeExternal = synchronized(nativeImeSessionLock) {
+            val pending = pendingNativeImeHandoff
+            if (
+                pending == null || pending.token != handoffToken || !pending.relayDetached ||
+                (!pending.phoneHostCleared && !allowMissingHost)
+            ) {
+                null
+            } else {
+                pendingNativeImeHandoff = null
+                pending.restoreExternal
+            }
+        } ?: return
+
+        if (routeExternal) showImeOnExternal() else routeImeToPhone()
+        Log.i(
+            TAG,
+            "DIAG-IME-SESSION native handoff committed token=$handoffToken " +
+                "route=${if (routeExternal) "EXTERNAL" else "DIRECT"} " +
+                "fallback=$allowMissingHost",
+        )
+    }
+
     private var displayWidth: Int = 1920
     private var displayHeight: Int = 1080
     // While TRUE the setters below keep updating the INTERNAL position (it
@@ -576,6 +801,26 @@ class InputInjector(
     /** (cursorX, cursorY) updated on each pointer move. Observable by the cursor overlay. */
     val cursorPosition: StateFlow<Pair<Float, Float>> = _cursorPosition.asStateFlow()
 
+    /**
+     * The pointer's ABSOLUTE position on the injected display, read directly
+     * rather than through [cursorPosition].
+     *
+     * Exists for the external keyboard's grab bar. That drag must be driven by a
+     * reference the keyboard window CANNOT move, because window-local pointer
+     * coordinates are not one: `updateViewLayout` is async, so the frame those
+     * coordinates are measured against lags the position we last asked for, and
+     * every reposition re-delivers the still-pressed pointer with new local
+     * coordinates. The window's own motion becomes the input and the loop runs
+     * away (extkb4.txt 17:28:19.0-19.8: 35 repositions, y 546→246→796, with ZERO
+     * touch MOVE events delivered — a still finger, and the keyboard drove itself
+     * off the display).
+     *
+     * Deliberately NOT the StateFlow: that one is gated by suppressCursorPublish
+     * (glued-cursor caption drags), so it can hold a stale value exactly while a
+     * drag is in flight. This reads the live field.
+     */
+    val cursorPointAbsolute: Pair<Float, Float> get() = Pair(cursorX, cursorY)
+
     // ─── Dock right-click (in-process) ──────────────────────────────────────
     // The dock is PortalPad's own overlay; an injected touch long-press reaches
     // it as a quick tap (it can't carry mouse-button state), so it launched
@@ -596,6 +841,52 @@ class InputInjector(
     @Volatile var cursorOverWidgetOverlay: Boolean = false
     private val _widgetOverlayRightClickTick = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val widgetOverlayRightClickTick: kotlinx.coroutines.flow.SharedFlow<Long> = _widgetOverlayRightClickTick.asSharedFlow()
+
+    // Folder window: same in-process right-click routing as the dock. While
+    // any folder popup is open (COUNTER - popups nest), press-and-hold routes
+    // as a tick that the tile under the cursor collects to open its item menu
+    // (SH: an injected long-press reached our own window as a plain tap and
+    // just launched the item). Counter, not boolean: a sub-folder popup can be
+    // composed while its parent is still disposing.
+    @Volatile var folderWindowsOpen: Int = 0
+
+    // ── Keyboard seek-button hold (SH: hold ◀◀/▶▶ = continuous seek). The
+    // keyboard window itself can't see hold duration (injected presses land
+    // there as instant taps), so the TRACKPAD's streaming hold drives it:
+    // the probe publishes the buttons' display rects, the recognizer streams
+    // hold start/end, and this repeats the 10s seek until release.
+    @Volatile var kbSeekRewindRect: android.graphics.Rect? = null
+    @Volatile var kbSeekFfRect: android.graphics.Rect? = null
+    @Volatile private var kbSeekHoldDir = 0
+    @Volatile private var kbSeekHoldStamp = 0L
+
+    fun kbSeekHoldStart() {
+        val x = cursorX.toInt()
+        val y = cursorY.toInt()
+        val dir = when {
+            kbSeekRewindRect?.contains(x, y) == true -> -1
+            kbSeekFfRect?.contains(x, y) == true -> 1
+            else -> 0
+        }
+        if (dir == 0) return
+        kbSeekHoldDir = dir
+        kbSeekHoldStamp = android.os.SystemClock.uptimeMillis()
+        val media = PortalPadApp.instance.media
+        Thread {
+            while (kbSeekHoldDir == dir) {
+                runCatching { if (dir < 0) media.rewind() else media.fastForward() }
+                kbSeekHoldStamp = android.os.SystemClock.uptimeMillis()
+                Thread.sleep(500)
+            }
+        }.start()
+    }
+
+    fun kbSeekHoldEnd() {
+        if (kbSeekHoldDir != 0) kbSeekHoldStamp = android.os.SystemClock.uptimeMillis()
+        kbSeekHoldDir = 0
+    }
+    private val _folderRightClickTick = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
+    val folderRightClickTick: kotlinx.coroutines.flow.SharedFlow<Long> = _folderRightClickTick.asSharedFlow()
 
     // Dock reorder ("wiggle") mode state, hoisted here so it SURVIVES the dock
     // overlay recomposing/remounting when the dock config refreshes after a drop.
@@ -663,6 +954,18 @@ class InputInjector(
     // the glasses display is pinned to HIDE so the native keyboard never pops for
     // a glasses field — the relay is the sole on-phone keyboard. See repinImePolicy.
     @Volatile var autoOpenRelayEnabled: Boolean = false
+
+    /** Mirrors PORTALPAD_KB_ON_DISPLAY. When true a field tap on the external
+     *  display raises PortalPad's own keyboard there, and neither the typing page
+     *  nor a native IME request is made. Read on the accessibility service's
+     *  event path, hence @Volatile like its neighbours. */
+    @Volatile var portalPadKbOnDisplayEnabled: Boolean = false
+
+    /** Mirrors PORTALPAD_KB_FLOATING. When true a field tap raises PortalPad's
+     *  keyboard FLOATING over the phone (keys-only overlay), and neither the
+     *  typing page nor a native IME request is made. Read on the accessibility
+     *  event path (Build 2 wires field-tap; Build 1 uses the button only). */
+    @Volatile var portalPadKbFloatingEnabled: Boolean = false
 
     // Pre-built effect for the current strength (rebuilt only on change above).
     @Volatile private var cachedEffect: android.os.VibrationEffect? =
@@ -1032,6 +1335,41 @@ class InputInjector(
         // Fresh drag = fresh publish state (belt-and-braces against a leaked
         // suppression from an aborted caption move freezing the cursor).
         suppressCursorPublish = false
+        // The external keyboard drives ITSELF — it must not also be dragged as a
+        // window. Folded into the SAME gate as IME occlusion rather than an early
+        // return, and that distinction is the whole fix: this path still injects
+        // the touch DOWN/MOVE/UP ("forwarding ordinary drag"), which is exactly
+        // what the keyboard's own Compose drag needs. Returning early would have
+        // left it undraggable instead of doubly-dragged.
+        //
+        // EVIDENCE (extkb3.txt, 16:02:49.163): pressing the grab bar produced BOTH
+        //     InputInjector: dragStart → touch DOWN display=98 resize=false
+        //     Gesture      : DRAG START (hold + move)
+        // and the keyboard's own drag. Two implementations then moved one window
+        // from different inputs, and the relayouts walked it across the screen a
+        // pixel at a time — the "flies away the moment I hold it" report. Neither
+        // drag was wrong; they were simply both running.
+        val kb = extKeyboardBounds
+        val overExternalKeyboard = kb != null &&
+            cursorX >= kb.left && cursorX <= kb.right &&
+            cursorY >= kb.top && cursorY <= kb.bottom
+        val windowChromeOccluded =
+            cursorOccludedByInputMethod(refresh = true) || overExternalKeyboard
+        if (overExternalKeyboard) {
+            Log.d(
+                TAG,
+                "dragStart: over external keyboard at " +
+                    "(${cursorX.toInt()},${cursorY.toInt()}) — window grab suppressed, " +
+                    "forwarding ordinary drag",
+            )
+        }
+        if (windowChromeOccluded && !overExternalKeyboard) {
+            Log.i(
+                TAG,
+                "DIAG-IME-OCCLUSION window grab suppressed at " +
+                    "(${cursorX.toInt()},${cursorY.toInt()}); forwarding ordinary drag",
+            )
+        }
         if (useA11y()) {
             a11yDragActive = true
             a11yDragStartX = cursorX
@@ -1044,7 +1382,7 @@ class InputInjector(
         // handle sits at its top, so allow the cursor a little above the top), capture its
         // bounds, and move it via resize() on each dragMove. No touch injected on the pill
         // (so it also stops accidentally toggling the pill menu).
-        if (captionMove) {
+        if (captionMove && !windowChromeOccluded) {
             // LIVE menu check (not the TTL cache — full log 2026-07-17
             // 19:41:08.966: onPill=true while the menu was visibly open
             // because the cached flag was stale): with the pill menu up, a
@@ -1112,8 +1450,8 @@ class InputInjector(
         // so Android moves the window. The collapsed handle sits ON the window's top
         // resize edge, so WITHOUT this guard the edge-snap below turned every handle
         // drag into a vertical resize. Only non-caption grabs snap to a resize edge.
-        if (!captionMove) {
-        runCatching {
+        if (!captionMove || windowChromeOccluded) {
+        if (!windowChromeOccluded) runCatching {
             val tasks = PortalPadApp.instance.freeform.listTasks(displayId)
             // Focused = the task whose bounds contain the cursor (topmost wins;
             // listTasks is roughly front-to-back, so first match is fine).
@@ -1162,12 +1500,22 @@ class InputInjector(
             }
         } // end if (!captionMove)
 
-        sendHoverExitViaBackend(startX, startY)
-        backend.backend.pointer(
-            action = MotionEvent.ACTION_DOWN,
-            x = startX, y = startY, displayId = displayId,
-            source = InputDevice.SOURCE_TOUCHSCREEN, buttonState = 0, downTime = now,
-        )
+        pauseHoverForTouch(startX, startY)
+        try {
+            backend.backend.pointer(
+                action = MotionEvent.ACTION_DOWN,
+                x = startX, y = startY, displayId = displayId,
+                source = InputDevice.SOURCE_TOUCHSCREEN, buttonState = 0, downTime = now,
+            )
+        } catch (t: Throwable) {
+            // Do not leave hover permanently parked if the touch DOWN could not
+            // be delivered (for example while the UserService is rebinding).
+            dragDownTime = 0L
+            dragLockX = null
+            dragLockY = null
+            resumeHoverAfterTouch()
+            throw t
+        }
         clickHaptic()
         Log.d(TAG, "dragStart → touch DOWN display=$displayId ($startX,$startY) resize=${dragLockX != null || dragLockY != null}")
         // Instant resize border: Android paints the freeform resize outline only
@@ -1301,19 +1649,22 @@ class InputInjector(
             Log.d(TAG, "a11y dragEnd (${a11yDragStartX.toInt()},${a11yDragStartY.toInt()})→(${cursorX.toInt()},${cursorY.toInt()})")
             return@safe
         }
-        val backend = PortalPadApp.instance.clickBackend as? ClickBackend.ShizukuUserService
-            ?: return@safe
         if (dragDownTime == 0L) return@safe
-        if (backend.backend.isReady) {
-            backend.backend.pointer(
-                action = MotionEvent.ACTION_UP,
-                x = cursorX, y = cursorY, displayId = displayId,
-                source = InputDevice.SOURCE_TOUCHSCREEN, buttonState = 0, downTime = dragDownTime,
-            )
+        try {
+            val backend = PortalPadApp.instance.clickBackend as? ClickBackend.ShizukuUserService
+            if (backend?.backend?.isReady == true) {
+                backend.backend.pointer(
+                    action = MotionEvent.ACTION_UP,
+                    x = cursorX, y = cursorY, displayId = displayId,
+                    source = InputDevice.SOURCE_TOUCHSCREEN, buttonState = 0, downTime = dragDownTime,
+                )
+            }
+        } finally {
+            dragDownTime = 0L
+            dragLockX = null
+            dragLockY = null
+            resumeHoverAfterTouch()
         }
-        dragDownTime = 0L
-        dragLockX = null
-        dragLockY = null
         Log.d(TAG, "dragEnd → touch UP display=$displayId (${cursorX.toInt()},${cursorY.toInt()})")
         repinImePolicy()
     }
@@ -1350,6 +1701,14 @@ class InputInjector(
      */
     @Volatile private var hoverActive: Boolean = false
 
+    /**
+     * A touchscreen tap/drag and a MOUSE hover pointer cannot coexist for the
+     * Shizuku backend: InputDispatcher rejects HOVER_ENTER/MOVE while the touch
+     * pointer is down. Keep hover paused from the serialized HOVER_EXIT through
+     * the matching touch UP, then resume from the current cursor position.
+     */
+    @Volatile private var hoverPausedForTouch: Boolean = false
+
     // ─── Coalesced, off-thread hover injection (#5) ─────────────────────────
     // injectPointer is a BLOCKING binder round-trip to the UserService. Running
     // it on the gesture thread per trackpad delta blocks finger tracking. We
@@ -1367,6 +1726,10 @@ class InputInjector(
     /** Publish the latest cursor position and ensure a drain is scheduled.
      *  Returns immediately — no IPC on the caller (gesture) thread. */
     private fun scheduleHoverInject(x: Float, y: Float) {
+        if (hoverPausedForTouch) {
+            pendingHover.set(null)
+            return
+        }
         // While the a11y input path is active (untrusted display), backend
         // hover events are at best useless (Shizuku events don't land in
         // foreign windows there) and at worst they RACE the a11y gestures and
@@ -1381,7 +1744,7 @@ class InputInjector(
                 lastHoverLogAt = now
             }
             if (hoverActive) {
-                runCatching { injectExecutor.execute { sendHoverExitViaBackend(x, y) } }
+                runCatching { injectExecutor.execute { sendHoverExitOnInjectThread(x, y) } }
             }
             return
         }
@@ -1394,18 +1757,6 @@ class InputInjector(
                     runCatching { sendHoverViaBackend(p[0], p[1]) }
                 }
             }
-        }
-    }
-
-    /** Drain the pending hover synchronously before a tap/click/drag so the last
-     *  move lands BEFORE the touch (preserving move → exit → touch order). The
-     *  injector thread is single-threaded, so once this returns no hover inject
-     *  is in flight. Bounded wait — never hangs the gesture thread on a stall. */
-    private fun flushPendingHover() {
-        val p = pendingHover.getAndSet(null) ?: return
-        runCatching {
-            injectExecutor.submit { sendHoverViaBackend(p[0], p[1]) }
-                .get(50, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
     }
 
@@ -1422,6 +1773,7 @@ class InputInjector(
     private val EMIT_HOVER = true
 
     private fun sendHoverViaBackend(x: Float, y: Float) {
+        if (hoverPausedForTouch) return
         if (!EMIT_HOVER) {
             // Hard kill — bypass pref read entirely. Cursor overlay still
             // moves visually via the cursorPosition StateFlow; only the
@@ -1485,24 +1837,41 @@ class InputInjector(
      * reject the touch or misroute it. A reference mirror-cancel / hover-exit
      * routine does the same dance.
      */
-    private fun sendHoverExitViaBackend(x: Float, y: Float) {
+    /** Must run on [injectExecutor], so no HOVER event can cross a touch event. */
+    private fun sendHoverExitOnInjectThread(x: Float, y: Float) {
         if (!EMIT_HOVER) return
         val backend = PortalPadApp.instance.clickBackend
         if (backend !is ClickBackend.ShizukuUserService) return
         if (!backend.backend.isReady) return
-        // Land any coalesced hover move still queued on the injector thread
-        // BEFORE this exit (and the touch that follows), so ordering stays
-        // move → exit → touch and the exit sees correct hoverActive state.
-        flushPendingHover()
-        if (!hoverActive) return  // Already exited; no-op
+        pendingHover.set(null)
+        if (!hoverActive) return
         val now = SystemClock.uptimeMillis()
-        // Action 10 = ACTION_HOVER_EXIT, source 8194 = MOUSE
         backend.backend.pointer(
             action = 10, x = x, y = y, displayId = displayId,
             source = 8194, buttonState = 0, downTime = now,
         )
         hoverActive = false
         Log.d(TAG, "hover EXIT disp=$displayId pos=(${x.toInt()},${y.toInt()})")
+    }
+
+    private fun sendHoverExitViaBackend(x: Float, y: Float) {
+        // Hover MOVE/EXIT share one injector queue. Waiting for the queued EXIT
+        // establishes HOVER_EXIT → touch-DOWN order on the input dispatcher.
+        runCatching {
+            injectExecutor.submit { sendHoverExitOnInjectThread(x, y) }
+                .get(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun pauseHoverForTouch(x: Float, y: Float) {
+        hoverPausedForTouch = true
+        pendingHover.set(null)
+        sendHoverExitViaBackend(x, y)
+    }
+
+    private fun resumeHoverAfterTouch() {
+        hoverPausedForTouch = false
+        scheduleHoverInject(cursorX, cursorY)
     }
 
     /**
@@ -1519,6 +1888,20 @@ class InputInjector(
         // VD), not the phone's own display 0.
         if (displayId != 0) {
             PortalPadApp.instance.lastGlassesTapAt = android.os.SystemClock.elapsedRealtime()
+            // On-display keyboard: report taps OUTSIDE its window. Taps on empty
+            // non-clickable space emit no accessibility event, so the a11y
+            // dismiss branch never hears them; the probe dismisses after a grace
+            // window unless a click event arrives (then a11y is the authority).
+            com.portalpad.app.presentation.ExternalKeyboardProbe.let { kb ->
+                if (kb.isVisible() && !kb.containsPoint(cursorX, cursorY)) {
+                    kb.onInjectedTapOutside()
+                }
+            }
+            // Floating keyboard lives on the PHONE, so every external-display tap
+            // is outside it by definition - same watchdog, no bounds check.
+            com.portalpad.app.presentation.FloatingKeyboardOverlay.let { fkb ->
+                if (fkb.isVisible()) fkb.onInjectedTapOutside()
+            }
         }
         // Notify desktop-mode window controls of the click coordinate (used for
         // click-to-grab window move/resize). Cheap no-op when nothing observes.
@@ -1574,12 +1957,16 @@ class InputInjector(
                 // 1) Park the mouse cursor with HOVER_EXIT so the touch event
                 //    isn't filtered by Android's input dispatcher as a
                 //    mouse-button spoof. A reference implementation does the same.
-                sendHoverExitViaBackend(x.toFloat(), y.toFloat())
+                pauseHoverForTouch(x.toFloat(), y.toFloat())
                 // 2) Real TOUCHSCREEN tap — this is what the OS routes to
                 //    the standard tap-gesture detectors that mobile apps use.
                 //    Mouse BUTTON_PRIMARY events don't trigger taps in most
                 //    apps, so we stick with touchscreen here.
-                val ok = backend.backend.tap(displayId, x.toFloat(), y.toFloat())
+                val ok = try {
+                    backend.backend.tap(displayId, x.toFloat(), y.toFloat())
+                } finally {
+                    resumeHoverAfterTouch()
+                }
                 debugToast(
                     if (ok) "Left click → Shizuku (touch) display=$displayId ($x,$y)"
                     else "Left click → Shizuku tap returned false"
@@ -1611,8 +1998,12 @@ class InputInjector(
         when (val backend = PortalPadApp.instance.clickBackend) {
             is ClickBackend.ShizukuUserService -> {
                 if (!backend.backend.isReady) return@safe
-                sendHoverExitViaBackend(x, y)
-                backend.backend.tap(displayId, x, y)
+                pauseHoverForTouch(x, y)
+                try {
+                    backend.backend.tap(displayId, x, y)
+                } finally {
+                    resumeHoverAfterTouch()
+                }
                 repinImePolicy()
             }
             is ClickBackend.Shell -> {
@@ -1635,10 +2026,24 @@ class InputInjector(
      * dispatcher may reject or misroute the touch.
      */
     fun rightClick() = safe {
+        // A hold over the keyboard's seek buttons already streamed continuous
+        // seeking - the release-time hold classification must not ALSO fire a
+        // long-press tap there (it would land as one extra seek step).
+        if (kbSeekHoldDir != 0 ||
+            android.os.SystemClock.uptimeMillis() - kbSeekHoldStamp < 600
+        ) {
+            return@safe
+        }
         clickHaptic()
         // If the cursor is over PortalPad's own dock overlay, handle the
         // right-click IN-PROCESS (open the item menu) and skip injection — an
         // injected long-press reaches the dock as a tap and would just launch.
+        // Folder popup first: it floats over everything (including the dock's
+        // expanded window), so while one is open the hold belongs to it.
+        if (folderWindowsOpen > 0) {
+            _folderRightClickTick.tryEmit(android.os.SystemClock.uptimeMillis())
+            return@safe
+        }
         if (cursorOverDock) {
             _dockRightClickTick.tryEmit(android.os.SystemClock.uptimeMillis())
             return@safe
@@ -1679,8 +2084,12 @@ class InputInjector(
                     debugToast("Right click BLOCKED — Shizuku UserService not bound")
                     return@safe
                 }
-                sendHoverExitViaBackend(x.toFloat(), y.toFloat())
-                val ok = backend.backend.longPress(displayId, x.toFloat(), y.toFloat(), 1200L)
+                pauseHoverForTouch(x.toFloat(), y.toFloat())
+                val ok = try {
+                    backend.backend.longPress(displayId, x.toFloat(), y.toFloat(), 1200L)
+                } finally {
+                    resumeHoverAfterTouch()
+                }
                 debugToast(
                     if (ok) "Right click → Shizuku (touch long-press) display=$displayId"
                     else "Right click → Shizuku long-press returned false"
@@ -1738,8 +2147,12 @@ class InputInjector(
                     debugToast("Double click BLOCKED — Shizuku UserService not bound")
                     return@safe
                 }
-                sendHoverExitViaBackend(x.toFloat(), y.toFloat())
-                val ok = backend.backend.tap(displayId, x.toFloat(), y.toFloat())
+                pauseHoverForTouch(x.toFloat(), y.toFloat())
+                val ok = try {
+                    backend.backend.tap(displayId, x.toFloat(), y.toFloat())
+                } finally {
+                    resumeHoverAfterTouch()
+                }
                 debugToast(
                     if (ok) "Double click → Shizuku (touch) display=$displayId ($x,$y)"
                     else "Double click → Shizuku tap returned false"
@@ -1829,6 +2242,15 @@ class InputInjector(
         val be = PortalPadApp.instance.activeBoundBackend ?: return@safe
         if (!be.isReady) return@safe
         be.injectScroll(cursorX, cursorY, vNotches, 0f, displayId)
+    }
+
+    /** Horizontal wheel. The backend has always accepted an h argument; nothing
+     *  ever passed one because REL_HWHEEL was not captured, so the fourth
+     *  parameter above sat hardcoded at 0f. */
+    fun wheelScrollHorizontal(hNotches: Float) = safe {
+        val be = PortalPadApp.instance.activeBoundBackend ?: return@safe
+        if (!be.isReady) return@safe
+        be.injectScroll(cursorX, cursorY, 0f, hNotches, displayId)
     }
 
     /**
@@ -2301,6 +2723,20 @@ class InputInjector(
                 return
             }
         }
+        // While the typing page is up it OWNS the external display's IME policy
+        // (FALLBACK, so the keyboard stays on the phone). suppressImeRepin was
+        // only ever checked on the per-key path, so a display event could re-pin
+        // mid-page and silently break the page's own keyboard routing. Caught in
+        // kb1.txt 2026-07-19:
+        //   14:53:49.117 relay IME mode ON:  policy=1(FALLBACK)
+        //   14:53:51.134 repin disp=44 policy=0   <-- page still open
+        //   14:53:52.757 relay IME mode OFF: restored policy=0
+        // setRelayImeMode(false) clears the flag when the page closes, so the
+        // next real native keyboard request can apply its normal policy.
+        if (suppressImeRepin) {
+            Log.d(TAG, "repin SUPPRESSED (typing page owns the policy)")
+            return
+        }
         val targetDisplay = displayId
         if (targetDisplay == 0) return    // local display — no pinning needed
         val backend = PortalPadApp.instance.clickBackend
@@ -2356,7 +2792,9 @@ class InputInjector(
      * of hiding. HIDE (2) was the keystroke-forwarding-era fix and became the
      * blink cycle's cause once forwarding was removed — see the inline
      * comment below for the full history.
-     * On exit we restore the normal policy via repinImePolicy().
+     * On Relay exit we leave the normal policy alone. A forced policy write at
+     * that moment relayouts the display IME but does not create an editor-owned
+     * keyboard request, and it proved no more reliable for Direct or External.
      */
     fun setRelayImeMode(active: Boolean) {
         suppressImeRepin = active
@@ -2411,6 +2849,19 @@ class InputInjector(
     fun showImeOnExternal() {
         imeOnExternalEnabled = true
         repinImePolicy(aggressive = false)
+        Log.i(TAG, "DIAG-NATIVEKB route selected EXTERNAL disp=$displayId")
+    }
+
+    /**
+     * Route an editor-owned native IME to the phone without focusing, clicking,
+     * replaying, or force-showing anything. This is used only after an explicit
+     * user choice to switch from External to Direct, so the policy changes now
+     * instead of waiting for the asynchronous preference collector.
+     */
+    fun routeImeToPhone() {
+        imeOnExternalEnabled = false
+        repinImePolicy(aggressive = false)
+        Log.i(TAG, "DIAG-NATIVEKB route selected DIRECT disp=$displayId")
     }
 
     /**
@@ -2432,6 +2883,90 @@ class InputInjector(
         val ok = runCatching { shizuku.showImeOnFocusedEditor() }.getOrDefault(false)
         Log.d(TAG, "forceShowImeOnPhone ok=$ok")
         return ok
+    }
+
+    /**
+     * Hide the current native IME from system_server. Direct mode's editor lives
+     * in the external app, so TrackpadActivity cannot supply the served editor
+     * token required by normal WindowInsets/IMM hide calls. This is a single
+     * explicit user-action request, not a visibility poll or recovery loop.
+     */
+    fun hideNativeImeFromServer(): Boolean {
+        val backend = PortalPadApp.instance.clickBackend
+        val shell = (backend as? ClickBackend.ShizukuUserService)?.backend
+        if (shell == null || !shell.isReady) {
+            Log.w(TAG, "hideNativeImeFromServer SKIPPED: backend not ready")
+            return false
+        }
+        val ok = runCatching { shell.hideImeFromServer() }.getOrDefault(false)
+        Log.i(TAG, "DIAG-NATIVEKB server-side hide result=$ok")
+        return ok
+    }
+
+    /** Dismiss Direct mode through the editor that actually owns the IME.
+     *
+     * Samsung renders the FALLBACK-display keyboard on display 0, but Chrome's
+     * editor and Back callback still live on the current external display. A
+     * server-only hide removes the surface while leaving Chrome's requested-
+     * visible bit set, so the keyboard reappears a few hundred milliseconds
+     * later. Injecting one Back to the live external display lets the owning
+     * editor clear that request. The server hide runs once afterward only as a
+     * visual fallback; this is one explicit user action, never a retry loop. */
+    fun dismissDirectImeFromOwner(): Boolean {
+        val targetDisplay = displayId
+        val backend = PortalPadApp.instance.clickBackend
+        val shell = (backend as? ClickBackend.ShizukuUserService)?.backend
+        if (
+            targetDisplay == 0 || imeOnExternalEnabled || shell == null || !shell.isReady
+        ) {
+            Log.w(
+                TAG,
+                "DIAG-NATIVEKB owner dismiss unavailable disp=$targetDisplay " +
+                    "external=$imeOnExternalEnabled ready=${shell?.isReady == true}",
+            )
+            return false
+        }
+        keyExecutor.execute {
+            try {
+                val ownerBack = shell.key(targetDisplay, KeyEvent.KEYCODE_BACK)
+                try {
+                    Thread.sleep(DIRECT_IME_SERVER_HIDE_FALLBACK_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                val serverHide = shell.hideImeFromServer()
+                Log.i(
+                    TAG,
+                    "DIAG-NATIVEKB owner dismiss disp=$targetDisplay " +
+                        "back=$ownerBack serverFallback=$serverHide",
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "DIAG-NATIVEKB owner dismiss failed disp=$targetDisplay", t)
+            }
+        }
+        Log.i(TAG, "DIAG-NATIVEKB owner dismiss queued disp=$targetDisplay")
+        return true
+    }
+
+    /**
+     * True when a soft keyboard is currently on screen. The native-keyboard path
+     * uses this to VERIFY that tapping/focusing an external-display field raised
+     * the phone keyboard; false means fall back to the relay page.
+     *
+     * Deliberately tolerant: any missing backend / missing method / thrown call
+     * answers false, and false only ever costs a relay page — never a dead
+     * keyboard. Uses the shared shell backend so root and Shizuku both work.
+     */
+    fun isNativeImeShown(): Boolean {
+        // ShizukuUserService is the one wrapper variant — despite the historical
+        // name it carries the root-bound service too, so this covers both modes.
+        val backend = PortalPadApp.instance.clickBackend
+        val shell = (backend as? ClickBackend.ShizukuUserService)?.backend
+        if (shell == null || !shell.isReady) {
+            Log.w(TAG, "isNativeImeShown SKIPPED: backend not ready")
+            return false
+        }
+        return runCatching { shell.isImeShown() }.getOrDefault(false)
     }
 
     /**
@@ -2532,6 +3067,11 @@ class InputInjector(
         // momentarily returns empty (the pill menu opening/closing drops the node),
         // so the MOVE zone does not flicker to a resize edge mid-interaction.
         private const val HANDLE_RECTS_GRACE_MS = 600L
+        // Accessibility windows are already in memory; 100ms keeps IME
+        // occlusion responsive without scanning on every raw pointer sample.
+        private const val IME_BOUNDS_CACHE_TTL_MS = 100L
+        private const val NATIVE_IME_HANDOFF_FALLBACK_MS = 750L
+        private const val DIRECT_IME_SERVER_HIDE_FALLBACK_MS = 350L
         // Widget edit-mode cursor zones (px). Edges reach generously OUTWARD
         // (covers the half-in dots and the 1-tall widget's fully-out S dot) but
         // barely inward, so resize glyphs never sit on the widget's face; the
