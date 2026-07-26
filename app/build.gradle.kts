@@ -26,8 +26,8 @@ android {
         applicationId = "com.portalpad.app"
         minSdk = 30
         targetSdk = 34
-        versionCode = 150
-        versionName = "1.5-beta"
+        versionCode = 160
+        versionName = "1.6-beta"
         // Compile timestamp for the update checker's same-tag heuristic: when
         // the installed versionName equals GitHub's latest tag but the release
         // asset carries no sha256 digest, a release published AFTER this build

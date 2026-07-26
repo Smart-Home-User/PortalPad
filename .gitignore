@@ -30,7 +30,7 @@ keystore.properties
 app/release/
 
 # Session handoff notes — internal, deliberately never published
-handoff.md
+handoff*.md
 
 # Keep the wrapper jar so checkouts can './gradlew' immediately
 !gradle/wrapper/gradle-wrapper.jar

@@ -283,18 +283,14 @@ class DockOverlay(
         barSpanW = spanW
         barSpanH = spanH
         barGravity = params.gravity
-        // Backdrop blur for the macOS frosted-glass effect. Only available on
-        // Android 12+ and only honored when the OEM ships with cross-window
-        // blurs enabled (Pixel yes; some Samsung firmware no). Silently a
-        // no-op elsewhere — the translucent fill alone still looks good.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { params.blurBehindRadius = 40 }
-            runCatching {
-                params.flags = params.flags or
-                    WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-                windowManager.updateViewLayout(composeView, params)
-            }
-        }
+        // NOTE: this window must NOT set FLAG_BLUR_BEHIND / blurBehindRadius
+        // (the old macOS frosted-glass attempt). On OEMs that honor
+        // cross-window blur (Pixel; Samsung ships with it disabled) WM
+        // realizes it as a FULLSCREEN blur layer across the whole VD — the
+        // entire desktop frosts, not just the strip behind the dock pill
+        // (Pixel 8 Pro, 2026-07-25: "Dim Layer for PortalPad Session"
+        // backgroundBlurRadius=40 over wallpaper + apps). The translucent
+        // fill is the whole glassy look.
         view = composeView
         isShowing = true
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)

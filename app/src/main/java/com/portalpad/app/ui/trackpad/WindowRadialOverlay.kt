@@ -130,9 +130,12 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
             dismissOnClickOutside = false,
         ),
     ) {
+        // Size to the REAL display, not the dialog window — same pinned-density
+        // vs dialog-window mismatch fixed in QuickWheelOverlay; see
+        // rememberRealScreenSizeDp for the full explanation.
+        val realScreen = com.portalpad.app.ui.common.rememberRealScreenSizeDp()
         Box(
-            Modifier
-                .fillMaxSize()
+            (if (realScreen != null) Modifier.size(realScreen) else Modifier.fillMaxSize())
                 .background(Color.Black.copy(alpha = 0.45f))
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
             contentAlignment = Alignment.BottomCenter,

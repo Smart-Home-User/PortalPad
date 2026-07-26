@@ -134,10 +134,40 @@ class InputInjector(
 
     /** Route this gesture through the accessibility framework: external display,
      *  and either untrusted (no VD) or the active backend unavailable, and the
-     *  a11y service is connected to dispatch. Mirrors the tap/long-press gate. */
-    private fun useA11y(): Boolean =
-        displayId != 0 && (!usingVd || !activeBackendReady()) &&
+     *  a11y service is connected to dispatch. Mirrors the tap/long-press gate.
+     *
+     *  HISTORY (2026-07-25): a `preferA11yOnDevice` (non-Samsung) gate briefly
+     *  forced EVERY external-display gesture down the a11y lane, to work around
+     *  what looked like stock Android eating our injected touches. The real
+     *  cause was ShellUserService resolving the Android-14-removed
+     *  `InputManager.getInstance()` — Shizuku injection was a silent no-op on
+     *  Pixel, not filtered. With that fixed, the gate is gone: native injection
+     *  is higher fidelity for drags/holds/momentum, and this returns to being a
+     *  genuine fallback on every device.
+     *
+     *  [op] only labels the LANE log — it does not affect the decision. */
+    private fun useA11y(op: String = "gesture"): Boolean {
+        val a11y = displayId != 0 && (!usingVd || !activeBackendReady()) &&
             PortalPadAccessibilityService.instance != null
+        logLane(op, a11y)
+        return a11y
+    }
+
+    /** LANE DIAG: one line per gesture family whenever its delivery lane
+     *  CHANGES (shizuku ↔ a11y), so a capture shows which path the trackpad is
+     *  really using without spamming a line per scroll sample. */
+    private val laneState = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun logLane(op: String, a11y: Boolean) {
+        val lane = if (a11y) "a11y" else "shizuku"
+        if (laneState.put(op, lane) != lane) {
+            Log.w(
+                TAG,
+                "LANE $op → $lane (disp=$displayId usingVd=$usingVd " +
+                    "backendReady=${activeBackendReady()} " +
+                    "a11yBound=${PortalPadAccessibilityService.instance != null})",
+            )
+        }
+    }
 
     // One-shot a11y drag: record the start point; cursor tracks through dragMove;
     // dispatch a single start→end swipe on dragEnd.
@@ -1173,7 +1203,7 @@ class InputInjector(
     private var lastPinchSpan = PINCH_BASE_SPAN
 
     fun pinchUpdate(scale: Float) = safe {
-        if (useA11y()) {
+        if (useA11y("pinch")) {
             // One-shot a11y pinch: just accumulate; dispatched on commit.
             a11yPinchActive = true
             a11yPinchScale = scale
@@ -1226,7 +1256,7 @@ class InputInjector(
      */
     fun zoomStep(zoomIn: Boolean) {
         val target = if (zoomIn) 1.4f else 0.72f
-        if (useA11y()) {
+        if (useA11y("zoom")) {
             pinchUpdate(target)
             pinchCommit()
             return
@@ -1370,7 +1400,7 @@ class InputInjector(
                     "(${cursorX.toInt()},${cursorY.toInt()}); forwarding ordinary drag",
             )
         }
-        if (useA11y()) {
+        if (useA11y("drag")) {
             a11yDragActive = true
             a11yDragStartX = cursorX
             a11yDragStartY = cursorY
@@ -1736,7 +1766,7 @@ class InputInjector(
         // get them cancelled — the Sony trackpad bug. Suppress the stream and
         // park any pointer left over from before the a11y state applied.
         // Throttled log so user-submitted captures show this mode is active.
-        if (useA11y()) {
+        if (useA11y("hover")) {
             pendingHover.set(null)
             val now = SystemClock.uptimeMillis()
             if (now - lastHoverLogAt > 1000) {
@@ -1930,6 +1960,11 @@ class InputInjector(
         // foreign app windows. An a11y-dispatched gesture is system-sourced and
         // honored without display trust, so prefer it there. Falls through to the
         // normal backend if the a11y service isn't connected / can't dispatch.
+        //
+        // Same condition as useA11y(), spelled out because this branch also
+        // needs the svc null-check ordering below. (The non-Samsung
+        // preferA11yOnDevice gate that briefly lived here is gone — see the
+        // history note on useA11y.)
         if (displayId != 0 && (!usingVd || !activeBackendReady())) {
             val svc = PortalPadAccessibilityService.instance
             if (svc != null) {
@@ -2207,7 +2242,7 @@ class InputInjector(
         // The accumulated motion is being delivered as this swipe — clear it.
         scrollAccumX = 0f
         scrollAccumY = 0f
-        if (useA11y()) {
+        if (useA11y("scroll")) {
             // Feed the swipe vector to the paced/coalesced a11y scroller — one
             // gesture in flight at a time, so swipes don't cancel each other.
             PortalPadAccessibilityService.instance?.scrollGesture(
@@ -2443,20 +2478,32 @@ class InputInjector(
             // Shizuku outage is a no-op instead of a crash (the on-screen banner
             // already tells the user Shizuku is down).
             try {
+                // KEYDIAG-ROUTE: which lane actually carried this key. Added
+                // 2026-07-25 — the "KEY <code>" line below prints even when NO
+                // branch injected anything (helper unbound AND shell not
+                // ready), so it was never proof of delivery. Pixel D-pad hunt.
                 when (backend) {
                     is ClickBackend.ShizukuUserService -> {
                         if (backend.backend.isReady) {
                             val ok = backend.backend.key(targetDisplay, keycode)
+                            Log.w(TAG, "KEYDIAG-ROUTE userService key=$keycode disp=$targetDisplay ok=$ok")
                             if (!ok && access.isReady) {
+                                Log.w(TAG, "KEYDIAG-ROUTE shell-fallback key=$keycode disp=$targetDisplay")
                                 access.execShell("input ${displayFlag()}keyevent $keycode")
                             }
                         } else if (access.isReady) {
+                            Log.w(TAG, "KEYDIAG-ROUTE shell (helper unbound) key=$keycode disp=$targetDisplay")
                             access.execShell("input ${displayFlag()}keyevent $keycode")
+                        } else {
+                            Log.w(TAG, "KEYDIAG-ROUTE DROPPED key=$keycode — helper unbound AND shell not ready")
                         }
                     }
                     is ClickBackend.Shell -> {
                         if (access.isReady) {
+                            Log.w(TAG, "KEYDIAG-ROUTE shell-backend key=$keycode disp=$targetDisplay")
                             access.execShell("input ${displayFlag()}keyevent $keycode")
+                        } else {
+                            Log.w(TAG, "KEYDIAG-ROUTE DROPPED key=$keycode — shell backend not ready")
                         }
                     }
                 }

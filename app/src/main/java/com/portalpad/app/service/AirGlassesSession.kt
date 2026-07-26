@@ -341,16 +341,33 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         // blamed for dismissing Chrome's address-bar popup and removed; the
         // the reference implementation capture shows OWN_FOCUS set WITH its Chrome popup working, so
         // that was a misattribution — keeping the full set here.
+        // PIXEL/AOSP POWER-GROUP GATE (2026-07-25): on stock Android the VD's
+        // OWN power group is put to sleep by PowerManager after the screen
+        // timeout — injected events never count as user activity there, so the
+        // glasses went black mid-use (pp3-logcat: "PowerGroup: Sleeping power
+        // group (groupId=1, reason=timeout)" + SleepToken Display-off on the
+        // VD). One UI never enforces that timeout, so Samsung keeps the
+        // reference set bit-for-bit (screen-off survival depends on the
+        // own-group trio). Non-Samsung drops exactly that trio so the VD lives
+        // in the DEFAULT power group and inherits the phone's wakefulness.
+        // ALWAYS_UNLOCKED must go with the group bits — it's invalid (throws)
+        // without OWN_DISPLAY_GROUP/DEVICE_DISPLAY_GROUP. OWN_FOCUS is kept on
+        // both paths: it's group-independent and focus separation is
+        // load-bearing.
+        val samsungOwnGroupBits = VD_FLAG_OWN_DISPLAY_GROUP or
+            VD_FLAG_ALWAYS_UNLOCKED or
+            VD_FLAG_DEVICE_DISPLAY_GROUP
+        val isSamsungDevice =
+            android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true)
         val flags = VD_FLAG_PUBLIC or
             VD_FLAG_PRESENTATION or
             VD_FLAG_OWN_CONTENT_ONLY or
             VD_FLAG_SCALING_DISABLED or
             VD_FLAG_ROTATES_WITH_CONTENT or
             VD_FLAG_TRUSTED or
-            VD_FLAG_OWN_DISPLAY_GROUP or
-            VD_FLAG_ALWAYS_UNLOCKED or
             VD_FLAG_OWN_FOCUS or
-            VD_FLAG_DEVICE_DISPLAY_GROUP   // = 0xDD4B = 56651, matches the reference implementation
+            // Samsung total = 0xDD4B = 56651, matches the reference implementation
+            (if (isSamsungDevice) samsungOwnGroupBits else 0)
 
         // Prefer an app-owned TRUSTED VD (survives Shizuku stopping). Falls back
         // to the shell-owned VD automatically when app-owned isn't available —

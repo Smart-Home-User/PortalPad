@@ -157,22 +157,43 @@ fun QuickWheelOverlay(
         // fallback: when the Dialog dispatches correctly nothing changes; when
         // it reads 0 (the clipping case) the fallback fills in.
         val dialogNavDp = with(diagDensity) { navBottomPx.toDp() }
-        val bottomInset = if (dialogNavDp > fallbackBottomInset) dialogNavDp else fallbackBottomInset
+        // THIRD source, and the only one that survives a fullscreen window:
+        // ask the WindowManager for the nav bar's height ignoring visibility.
+        // Pixel 8 Pro read dialog=0 AND fallback=0 (the trackpad window is
+        // fullscreen, so the 3-button bar floats over it and nothing dispatches
+        // an inset) — the chips then bottom-anchored UNDER the bar, putting
+        // Home directly beneath "Widget Overlay". Taking the max keeps devices
+        // whose dispatch works (S24) byte-identical.
+        val systemNavDp = com.portalpad.app.ui.common.rememberNavigationBarBottomDp()
+        val dispatched = if (dialogNavDp > fallbackBottomInset) dialogNavDp else fallbackBottomInset
+        val bottomInset = if (systemNavDp > dispatched) systemNavDp else dispatched
         // Log the resolved value AND which source won, so a "chips are clipped"
         // report is answerable from one line. Reference case (v1.4, SM-S921U):
         // the Dialog reported 0 while the system's own screenshot metadata said
         // navigationBarHeight=126 / isNavigationBarVisible=true — i.e. dialog=0,
         // fallback=48dp, source=fallback is the HEALTHY reading on this ROM.
-        androidx.compose.runtime.LaunchedEffect(navBottomPx, fallbackBottomInset) {
+        androidx.compose.runtime.LaunchedEffect(navBottomPx, fallbackBottomInset, systemNavDp) {
             android.util.Log.d(
                 "QuickWheel",
                 "DIAG-INSET dialog=$dialogNavDp fallback=$fallbackBottomInset " +
-                    "applied=$bottomInset source=${if (dialogNavDp > fallbackBottomInset) "dialog" else "fallback"}",
+                    "system=$systemNavDp applied=$bottomInset source=" +
+                    when (bottomInset) {
+                        systemNavDp -> "system"
+                        dialogNavDp -> "dialog"
+                        else -> "fallback"
+                    },
             )
         }
+        // Size to the REAL display, not the dialog window: a Dialog's window is
+        // sized from the DISPLAY configuration while this content renders at the
+        // activity's pinned density, so fillMaxSize() overflows whenever the
+        // user's Display-size setting puts the device dp width above our pinned
+        // 411dp. See rememberRealScreenSizeDp. (Pixel 8 Pro: wheel pushed ~140px
+        // right with its lower half off-screen; unaffected devices are byte-wise
+        // identical because the computed size equals the window there.)
+        val realScreen = com.portalpad.app.ui.common.rememberRealScreenSizeDp()
         Box(
-            Modifier
-                .fillMaxSize()
+            (if (realScreen != null) Modifier.size(realScreen) else Modifier.fillMaxSize())
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.7f))
                 .padding(bottom = bottomInset)
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
@@ -279,14 +300,25 @@ fun QuickWheelOverlay(
                 // wheel's vertical center and HORIZONTALLY CENTERED in the gap
                 // between the ring's right edge and the screen edge (the pill
                 // version overflowed the chip row into a crushed sliver).
+                // Outward inset for BOTH side buttons (QR right, exit ✕ left).
+                // Must come from the REAL canvas width, not
+                // LocalConfiguration.screenWidthDp: inside a Dialog that reports
+                // the DEVICE's dp width, while this content renders in the
+                // activity's pinned 411dp canvas. SH's Pixel reported 527dp →
+                // inset 99.5dp → the 56dp buttons landed ~44dp PAST the screen
+                // edge (clipped, screenshot 2026-07-25). Samsung reports 360dp —
+                // narrower than the canvas — so the same bug parked its buttons
+                // ~25dp too far INWARD, which merely looked roomy. With the real
+                // width both land at the intended ~14dp edge gap.
+                val canvasW = realScreen?.width
+                    ?: androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
+                val sideX = (canvasW / 2 - 164.dp).coerceAtLeast(8.dp)
                 run {
                     // Equal-diagonal-gap point from the user's mock: below
                     // Disney+, outside the SE slot, above the card — solved so
                     // the gaps to the SE slot edge, the card's top edge, and
                     // the screen's right edge all land ~10-15dp. Right-edge
                     // anchored so the edge gap holds on any phone width.
-                    val screenW = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
-                    val sideX = (screenW / 2 - 164.dp).coerceAtLeast(8.dp)
                     Box(
                         Modifier
                             .align(Alignment.CenterEnd)
@@ -316,15 +348,14 @@ fun QuickWheelOverlay(
                 // translucent chrome, red glyph + red-tinted border as the
                 // destructive cue. Icon-only to match its sibling.
                 run {
-                    val screenW2 = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
-                    val sideX2 = (screenW2 / 2 - 164.dp).coerceAtLeast(8.dp)
+                    // Mirror of the QR button — same [sideX] solve, flipped.
                     // Bare red ✕ (user-picked over the squircle): the scrim
                     // is constant behind it so no chrome is needed; the 56dp
                     // box stays as an invisible generous tap target.
                     Box(
                         Modifier
                             .align(Alignment.CenterStart)
-                            .offset(x = -sideX2, y = 128.dp)
+                            .offset(x = -sideX, y = 128.dp)
                             .size(56.dp)
                             .pointerInput(Unit) {
                                 detectTapGestures {

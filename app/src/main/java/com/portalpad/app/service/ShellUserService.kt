@@ -70,6 +70,7 @@ class ShellUserService : IShellService.Stub {
 
     @Suppress("unused")
     constructor() {
+        reapStaleHelpers()
         setupReflection()
         Log.d(TAG, "ShellUserService init (no-arg); uid=${Process.myUid()}")
     }
@@ -77,25 +78,102 @@ class ShellUserService : IShellService.Stub {
     @Suppress("unused")
     constructor(context: Context) {
         this.context = context
+        reapStaleHelpers()
         setupReflection()
         Log.d(TAG, "ShellUserService init (Context); uid=${Process.myUid()}")
     }
 
+    /**
+     * Kill any OTHER live PortalPad helper process before this one starts work.
+     *
+     * WHY (2026-07-25, Pixel 8 Pro session): helpers leak. SH's device had FIVE
+     * live `com.portalpad.app:portalpad_shell` processes at once — the app dying
+     * (or being reinstalled) without unbinding leaves the old helper running,
+     * and with it the shell-owned VirtualDisplay it created. Consequences seen
+     * in the field:
+     *   - a stale VD keeps hosting tasks, so a singleTask launch (the wallpaper
+     *     backdrop, Chrome) is brought to front on the DEAD display and the
+     *     panel stays black — only a phone reboot cleared it;
+     *   - stale helpers keep serving OLD code after an APK update, which made
+     *     three consecutive fixes look like they "didn't work".
+     *
+     * Safe by construction: this runs only when a NEW helper process starts
+     * (a rebind to a live helper doesn't re-run the constructor), i.e. before
+     * the app has created this session's VD. Killing the old processes takes
+     * their orphaned VDs with them. Same-uid (shell) kills are permitted; the
+     * app process is untouched — its cmdline has no `portalpad_shell` suffix.
+     */
+    private fun reapStaleHelpers() {
+        runCatching {
+            val self = Process.myPid()
+            var reaped = 0
+            java.io.File("/proc").listFiles()?.forEach { entry ->
+                val pid = entry.name.toIntOrNull() ?: return@forEach
+                if (pid == self) return@forEach
+                val cmdline = runCatching {
+                    java.io.File(entry, "cmdline").readText().replace('\u0000', ' ').trim()
+                }.getOrNull() ?: return@forEach
+                if (!cmdline.contains(HELPER_PROCESS_TAG)) return@forEach
+                runCatching {
+                    Process.killProcess(pid)
+                    reaped++
+                    Log.w(TAG, "REAP stale helper pid=$pid ($cmdline)")
+                }
+            }
+            if (reaped > 0) Log.w(TAG, "REAP done — $reaped stale helper(s) killed")
+        }.onFailure { Log.w(TAG, "REAP failed (non-fatal)", it) }
+    }
+
     private fun setupReflection() {
         try {
-            val cls = Class.forName("android.hardware.input.InputManager")
-            inputManager = cls.getMethod("getInstance").invoke(null)
-            injectInputEventMethod = cls.getMethod(
-                "injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType,
-            )
+            // ROOT CAUSE of "nothing injects on Pixel" (2026-07-25):
+            // AOSP REMOVED InputManager.getInstance() in Android 14 — the
+            // singleton and injectInputEvent moved to InputManagerGlobal.
+            // Samsung One UI (and the XREAL Beam Pro) keep the legacy method,
+            // so S24 always worked while stock Android silently failed here:
+            // getMethod threw → catch → reflectionBroken = true → EVERY
+            // injectPointer/injectKey/injectTap/injectSwipe became a no-op
+            // that still returned success to the caller. Try the modern class
+            // first, fall back to the legacy one.
+            var mgr: Any? = null
+            var injectMethod: Method? = null
+            runCatching {
+                val g = Class.forName("android.hardware.input.InputManagerGlobal")
+                val instance = g.getMethod("getInstance").invoke(null)
+                val m = g.getMethod(
+                    "injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType,
+                )
+                if (instance != null) { mgr = instance; injectMethod = m }
+            }
+            if (mgr == null || injectMethod == null) {
+                val cls = Class.forName("android.hardware.input.InputManager")
+                mgr = cls.getMethod("getInstance").invoke(null)
+                injectMethod = cls.getMethod(
+                    "injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType,
+                )
+            }
+            inputManager = mgr
+            injectInputEventMethod = injectMethod
             setMotionDisplayId = runCatching {
                 MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
             }.getOrNull()
             setKeyDisplayId = runCatching {
                 KeyEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
             }.getOrNull()
+            // KEYDIAG (Pixel D-pad, 2026-07-25): these lookups fail SILENTLY
+            // (getOrNull) and an unstamped key falls back to "the focused
+            // display" — invisible misrouting. Log resolution once at init so
+            // a capture shows stamping health without a debugger.
+            Log.w(
+                TAG,
+                "KEYDIAG reflect: mgr=${inputManager?.javaClass?.simpleName} " +
+                    "inject=${injectInputEventMethod != null} " +
+                    "motionStamp=${setMotionDisplayId != null} keyStamp=${setKeyDisplayId != null}",
+            )
         } catch (t: Throwable) {
-            Log.e(TAG, "Reflection setup failed", t)
+            // LOUD: this used to fail silently and turn the whole Shizuku
+            // injection backend into a no-op (see the note above).
+            Log.e(TAG, "KEYDIAG reflect FAILED — Shizuku injection is DEAD", t)
             reflectionBroken = true
         }
     }
@@ -175,13 +253,26 @@ class ShellUserService : IShellService.Stub {
         }
     }
 
+    // Identity stamped on injected KeyEvents. Samsung keeps the historical
+    // deviceId=1 + FLAG_FROM_SYSTEM (proven across v1.x — do not change there).
+    // Stock Android apps that route keys per-device (Kodi) IGNORE arrows from
+    // device 1; the shell `input` tool's VIRTUAL_KEYBOARD identity (deviceId
+    // -1, flags 0) is what they accept. Proven on Pixel 8 Pro 2026-07-25:
+    // `input -d 51 keyevent 20` moved Kodi's focus while our device-1 events
+    // did nothing; BACK worked either way only because activity back-dispatch
+    // ignores device identity.
+    private val samsungKeyIdentity =
+        android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true)
+    private val injectedKeyDeviceId = if (samsungKeyIdentity) 1 else -1 // -1 = KeyCharacterMap.VIRTUAL_KEYBOARD
+    private val injectedKeyFlags = if (samsungKeyIdentity) KeyEvent.FLAG_FROM_SYSTEM else 0
+
     override fun injectKey(keyCode: Int, action: Int, metaState: Int, displayId: Int, deviceId: Int) {
         if (reflectionBroken) return
         val now = SystemClock.uptimeMillis()
         val event = KeyEvent(
             now, now, action, keyCode, 0, metaState,
-            if (deviceId >= 0) deviceId else 1, 0,
-            KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD,
+            if (deviceId >= 0) deviceId else injectedKeyDeviceId, 0,
+            injectedKeyFlags, InputDevice.SOURCE_KEYBOARD,
         )
         try {
             setDisplayId(event, displayId)
@@ -223,10 +314,22 @@ class ShellUserService : IShellService.Stub {
         val downTime = SystemClock.uptimeMillis()
         val down = KeyEvent(
             downTime, downTime, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-            1, 0, KeyEvent.FLAG_FROM_SYSTEM, source,
+            injectedKeyDeviceId, 0, injectedKeyFlags, source,
         )
         try {
             setDisplayId(down, displayId)
+            // KEYDIAG: per-press target trace. `readback` uses the event's own
+            // getDisplayId so a failed stamp shows up as -1 (INVALID) even
+            // when the setter reference is non-null but its invoke throws.
+            Log.w(
+                TAG,
+                "KEYDIAG key=$keyCode wantDisp=$displayId stamped=${setKeyDisplayId != null} " +
+                    "readback=${
+                        runCatching {
+                            InputEvent::class.java.getMethod("getDisplayId").invoke(down)
+                        }.getOrDefault(-999)
+                    } dev=$injectedKeyDeviceId flags=$injectedKeyFlags src=$source",
+            )
             injectInputEventMethod?.invoke(inputManager, down, injectModeAsync)
         } catch (t: Throwable) {
             Log.e(TAG, "Key DOWN inject failed", t)
@@ -236,7 +339,7 @@ class ShellUserService : IShellService.Stub {
         val upTime = SystemClock.uptimeMillis()
         val up = KeyEvent(
             downTime, upTime, KeyEvent.ACTION_UP, keyCode, 0, 0,
-            1, 0, KeyEvent.FLAG_FROM_SYSTEM, source,
+            injectedKeyDeviceId, 0, injectedKeyFlags, source,
         )
         try {
             setDisplayId(up, displayId)
@@ -2747,6 +2850,12 @@ class ShellUserService : IShellService.Stub {
 
     companion object {
         private const val TAG = "ShellUserService"
+
+        /** Process-name suffix Shizuku gives our helper (see
+         *  ShizukuClickBackend's `.processNameSuffix("portalpad_shell")`).
+         *  Used by [reapStaleHelpers] to spot leaked helper processes — keep
+         *  the two in sync. */
+        private const val HELPER_PROCESS_TAG = "portalpad_shell"
         /**
          * Strict allowlist — silences everything except PortalPad's own tags.
          * Built from the shared [com.portalpad.app.diag.LogTags.PORTALPAD_TAGS]
