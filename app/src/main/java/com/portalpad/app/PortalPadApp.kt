@@ -350,6 +350,17 @@ class PortalPadApp : Application() {
     val restoreOfferNudge: StateFlow<Int> = _restoreOfferNudge.asStateFlow()
     fun bumpRestoreOfferNudge() { _restoreOfferNudge.value += 1 }
 
+    /** True when the connected external display has fallen back to VGA-class
+     *  modes, i.e. the phone's video output cannot carry the signal the display
+     *  is asking for. Set by the foreground service at session start; the
+     *  trackpad shows a one-time explanation instead of leaving the user with a
+     *  640x480 desktop and no reason for it. See the detection comment in
+     *  PortalPadForegroundService (Pixel 8 Pro + super ultrawide, 2026-07-26 —
+     *  a hardware limit, nothing app-side can fix it). */
+    private val _displayLinkDegraded = MutableStateFlow(false)
+    val displayLinkDegraded: StateFlow<Boolean> = _displayLinkDegraded.asStateFlow()
+    fun setDisplayLinkDegraded(value: Boolean) { _displayLinkDegraded.value = value }
+
     // The dock's ACTUAL measured band rectangle on the external display, in real
     // display pixels: [left, top, right, bottom]. Published by DockOverlay after
     // each layout so the quick-settings flyout can mirror the dock's exact width

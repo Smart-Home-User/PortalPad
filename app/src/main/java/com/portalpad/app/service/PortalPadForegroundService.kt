@@ -194,6 +194,60 @@ class PortalPadForegroundService : Service() {
         Log.d(TAG, "Display listener suppressed ${durationMs}ms ($reason)")
     }
 
+    /**
+     * Re-read the external panel a moment after a session start and reconcile if
+     * it settled at a different size than we sampled. See the call site for the
+     * measured Pixel 21:9 timeline. Runs a few staggered checks past the
+     * suppression window rather than one, because the settle point varies with
+     * the mode being negotiated; each is a no-op unless the size really changed,
+     * and the first match stops the chain.
+     */
+    private fun scheduleModeSettleRecheck(physicalId: Int, builtW: Int, builtH: Int) {
+        // ARMED marker: without it a silent log is ambiguous — "the new code
+        // never ran" and "it ran and saw no difference" look identical, which
+        // cost a test round (SH, 2026-07-26: no MODE-SETTLE lines at all).
+        Log.d(TAG, "MODE-SETTLE armed disp=$physicalId built=${builtW}x$builtH")
+        val settleFired = java.util.concurrent.atomic.AtomicBoolean(false)
+        for (delay in longArrayOf(1700L, 2600L, 4000L)) {
+            mainHandler.postDelayed({
+                runCatching {
+                    val d = displayManager.getDisplay(physicalId) ?: return@runCatching
+                    val m = android.util.DisplayMetrics().also {
+                        @Suppress("DEPRECATION") d.getRealMetrics(it)
+                    }
+                    val nowW = m.widthPixels
+                    val nowH = m.heightPixels
+                    val liveExt = (applicationContext as PortalPadApp).externalDisplayId.value
+                    Log.d(
+                        TAG,
+                        "MODE-SETTLE check +${delay}ms disp=$physicalId now=${nowW}x$nowH " +
+                            "built=${builtW}x$builtH liveExternal=$liveExt",
+                    )
+                    if (nowW <= 0 || nowH <= 0) return@runCatching
+                    // Act on a REAL size change. The original version also
+                    // required externalDisplayId == physicalId — WRONG, and it
+                    // silently blocked every reconcile: that flow publishes a
+                    // DIFFERENT id than the physical panel (SH's Pixel, 21:9
+                    // switch: armed disp=77, now=2560x1080 vs built=1134x480,
+                    // but liveExternal=76, so the fix never fired). Existence of
+                    // the display (checked above) is guard enough — and
+                    // refreshExternalDisplay re-resolves the current external
+                    // display itself, so a stale call is a harmless no-op.
+                    // settleFired keeps the three staggered checks from stacking
+                    // reconciles once one has acted.
+                    if ((nowW != builtW || nowH != builtH) && settleFired.compareAndSet(false, true)) {
+                        Log.w(
+                            TAG,
+                            "MODE-SETTLE: panel settled at ${nowW}x$nowH but session was " +
+                                "built at ${builtW}x$builtH — forcing reconcile",
+                        )
+                        refreshExternalDisplay(force = true, trigger = "mode-settle")
+                    }
+                }
+            }, delay)
+        }
+    }
+
     private fun isDisplayListenerSuppressed(): Boolean =
         android.os.SystemClock.elapsedRealtime() < suppressDisplayListenerUntil ||
             // While a customization page is previewing, slider edits drive many
@@ -310,6 +364,11 @@ class PortalPadForegroundService : Service() {
     // of those fields actually changes (i.e. whether OS-side auto-detection is even
     // possible). Logged only when the signature CHANGES, since onDisplayChanged
     // fires on every window add/move/resize. Filter: `adb logcat -s PortalPadDisplayDiag`.
+    /** External display id the degraded-link card was last shown for, so the
+     *  notice arms once per connection instead of on every reconcile. Cleared
+     *  when a healthy link is seen. */
+    @Volatile private var lastDegradedNoticeFor: Int? = null
+
     @Volatile private var lastDisplayDiagSig: String? = null
     private fun logDisplayDiag(displayId: Int, trigger: String) {
         runCatching {
@@ -2801,8 +2860,66 @@ class PortalPadForegroundService : Service() {
                 val dpi = if (userDpi in 80..640) userDpi
                     else detectedDpi.takeIf { it in 120..480 } ?: 213
                 Log.d(TAG, "Starting AirGlassesSession: glasses=${external.displayId} ${w}x$h dpi=$dpi (userDpi=$userDpi detected=$detectedDpi)")
+                // LOW-BANDWIDTH LINK DETECTION (2026-07-26, Pixel 8 Pro).
+                // When the external display is switched to super ultrawide on a
+                // phone whose video output cannot carry 3840x1080, the display
+                // RE-ENUMERATES advertising only VGA-class modes and the OS runs
+                // it at 640x480 — PortalPad then silently builds a 640x480
+                // desktop that just looks broken. Evidence, same cable both
+                // phones: S24 offers 3840x1080@60 (and 1080p up to 120Hz+HDR);
+                // Pixel offers ONLY [640x480@59.9, 769x480@59.9]. A powered hub
+                // made no difference — it is the phone's display output.
+                // Nothing is app-fixable, so flag it and let the UI explain.
+                // Threshold: real external displays are >=1280 wide; the
+                // collapsed state tops out at 769.
+                val widestMode = runCatching {
+                    external.supportedModes.maxOf { it.physicalWidth }
+                }.getOrDefault(nativeW)
+                val linkDegraded = widestMode < 1280
+                app.setDisplayLinkDegraded(linkDegraded)
+                // Say it on the EXTERNAL DISPLAY too, not just the phone (SH:
+                // "the popup is on the phone screen rather than the external
+                // display"). The user is wearing the display when this happens,
+                // so that is where they are looking. Delayed so the mirror has
+                // attached (a card shown before it lands is covered), and armed
+                // once per display id so a refresh cannot spam it.
+                if (linkDegraded && lastDegradedNoticeFor != external.displayId) {
+                    lastDegradedNoticeFor = external.displayId
+                    mainHandler.postDelayed({
+                        runCatching {
+                            com.portalpad.app.presentation.GlassesToast.show(
+                                this,
+                                external,
+                                "This phone's video output cannot carry the super ultrawide " +
+                                    "signal, so the external display dropped to a very low " +
+                                    "resolution. Set the external display back to standard " +
+                                    "mode to continue.",
+                                durationMs = 9000L,
+                                title = "Super ultrawide is not available on this phone",
+                            )
+                        }
+                    }, 2500L)
+                } else if (!linkDegraded) {
+                    lastDegradedNoticeFor = null
+                }
 
                 suppressDisplayListener("AirGlassesSession.start")
+                // MODE-SETTLE RE-READ (2026-07-26, Pixel 8 Pro 21:9).
+                // A glasses mode switch REMOVES and re-ADDS the display, and the
+                // freshly added display is still settling: measured timeline
+                // (pp-219-switch.txt) — added at .885 reporting real 1134x480 on
+                // a 640x480 active mode, session started .890 (5ms later!),
+                // display switched to mode 2560x1080 at 25.058, and only reached
+                // real 2560x1080 at 25.335 (~450ms after the add). The two
+                // corrective "changed" events both landed INSIDE the 1500ms
+                // suppression window installed on the line above, so nothing
+                // ever re-read them and the session stayed at 1134x480 until the
+                // user restarted the service. Re-check after the suppression
+                // expires and reconcile if the panel grew; the resize-in-place
+                // path (same one used for 1920 -> 3840) does the rest.
+                // Cheap and self-limiting: only forces a refresh when the real
+                // size actually differs from what this session was built with.
+                scheduleModeSettleRecheck(external.displayId, w, h)
                 // rebind(): if the session survived the disconnect grace, adopt
                 // the NEW physical id and resize the SAME VD in place — tasks
                 // (and their in-app state, e.g. Chrome tabs) are never touched.

@@ -164,7 +164,12 @@ fun QuickWheelOverlay(
         // an inset) — the chips then bottom-anchored UNDER the bar, putting
         // Home directly beneath "Widget Overlay". Taking the max keeps devices
         // whose dispatch works (S24) byte-identical.
-        val systemNavDp = com.portalpad.app.ui.common.rememberNavigationBarBottomDp()
+        // ONE geometry subscription for both the size and the nav-bar height —
+        // it re-measures on window layout changes (keyguard transitions), which
+        // is what fixes "wheel opened before a screen off/on overlaps the nav
+        // bar until you unlock" without needing the wheel to be reopened.
+        val geometry = com.portalpad.app.ui.common.rememberDialogGeometry()
+        val systemNavDp = geometry.navBottom
         val dispatched = if (dialogNavDp > fallbackBottomInset) dialogNavDp else fallbackBottomInset
         val bottomInset = if (systemNavDp > dispatched) systemNavDp else dispatched
         // Log the resolved value AND which source won, so a "chips are clipped"
@@ -191,7 +196,7 @@ fun QuickWheelOverlay(
         // 411dp. See rememberRealScreenSizeDp. (Pixel 8 Pro: wheel pushed ~140px
         // right with its lower half off-screen; unaffected devices are byte-wise
         // identical because the computed size equals the window there.)
-        val realScreen = com.portalpad.app.ui.common.rememberRealScreenSizeDp()
+        val realScreen = geometry.screen
         Box(
             (if (realScreen != null) Modifier.size(realScreen) else Modifier.fillMaxSize())
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.7f))

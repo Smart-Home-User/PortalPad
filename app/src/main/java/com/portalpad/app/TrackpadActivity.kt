@@ -177,6 +177,7 @@ class TrackpadActivity : PinnedDensityActivity() {
             PortalPadTheme {
                 TrackpadScreen(injector = injector, initialMode = initialMode)
                 RestoreSessionOffer()
+                DisplayLinkDegradedNotice()
             }
         }
         installPhoneImeBackGuard()
@@ -835,6 +836,59 @@ private fun openTypingPageFromKeyboardButton(
                 }
             },
         android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0).toBundle(),
+    )
+}
+
+/**
+ * One-time explanation when the external display link has collapsed to
+ * VGA-class modes — the phone's video output cannot carry the signal the
+ * display is asking for (typically after switching it to super ultrawide).
+ * Without this the user just gets a tiny, broken-looking desktop with no
+ * reason given. Nothing here is fixable in software: verified on a Pixel 8 Pro
+ * against a Galaxy S24 with the SAME cable, and with a powered hub.
+ * Shown once per degraded attach; the session is NOT blocked.
+ */
+@Composable
+private fun DisplayLinkDegradedNotice() {
+    val app = PortalPadApp.instance
+    val degraded by app.displayLinkDegraded.collectAsState()
+    val extDisplayId by app.externalDisplayId.collectAsState()
+    var dismissedForDisplay by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<Int?>(null)
+    }
+    // Re-arm on a fresh attach so switching the display back and forth explains
+    // itself again, but never nag twice for the same connection.
+    if (!degraded || extDisplayId == null || dismissedForDisplay == extDisplayId) return
+    androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
+        onDismissRequest = { dismissedForDisplay = extDisplayId },
+        containerColor = com.portalpad.app.ui.theme.AbSurfaceElevated,
+        title = {
+            androidx.compose.material3.Text(
+                "Super ultrawide is not available on this phone",
+                color = com.portalpad.app.ui.theme.AbOnSurface,
+            )
+        },
+        text = {
+            androidx.compose.material3.Text(
+                "This phone's video output cannot carry the super ultrawide signal, " +
+                    "so the external display dropped to a very low resolution. " +
+                    "Set the external display back to standard mode to continue.",
+                color = com.portalpad.app.ui.theme.AbOnSurfaceMuted,
+            )
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = { dismissedForDisplay = extDisplayId }) {
+                androidx.compose.material3.Text(
+                    "Got it",
+                    color = com.portalpad.app.ui.theme.AbPrimaryBright,
+                )
+            }
+        },
     )
 }
 
