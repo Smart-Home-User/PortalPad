@@ -143,6 +143,78 @@ class PortalPadAccessibilityService : AccessibilityService() {
         else -> "type$t"
     }
 
+    /**
+     * Auto-activates "Desktop" on Pixel's connected-display dialog (2026-07-26).
+     *
+     * Pixel's "Connect to external display" bottom sheet offers Desktop /
+     * Mirror / Cancel, and picking Mirror leaves PortalPad with a display it
+     * cannot use. The agreed design is POPUP-FIRST: activate the Desktop button
+     * on the live dialog rather than writing the persistent system setting
+     * (`secure mirror_built_in_display`), because there is no known way to
+     * restore "Show connection dialog" afterwards — writing it is a one-way
+     * door that destroys the user's preference.
+     *
+     * Node ids captured from a live dialog (uiautomator dump, SH's Pixel 8 Pro):
+     *   container  com.android.systemui:id/cd_bottom_sheet
+     *   TARGET     com.android.systemui:id/start_desktop_mode   (text "Desktop")
+     *              com.android.systemui:id/start_mirroring      (text "Mirror")
+     *              com.android.systemui:id/cancel
+     *   AVOID      com.android.systemui:id/save_connection_preference
+     *              ("Don't ask me again" — ticking it stops the dialog appearing
+     *              permanently, i.e. the same one-way door.)
+     *
+     * Matching is by VIEW ID on purpose: the labels are localized and the
+     * wording changes between Android versions. Verified on device before the
+     * click was added — the probe logged clickable=true enabled=true
+     * text='Desktop'. Every outcome is logged (CD-DIALOG ...) so a silent
+     * no-click is diagnosable from one grep.
+     */
+    private fun probeConnectedDisplayDialog() {
+        runCatching {
+            val hits = windows.mapNotNull { it.root }.flatMap { root ->
+                runCatching {
+                    root.findAccessibilityNodeInfosByViewId(CD_DESKTOP_BUTTON_ID)
+                }.getOrDefault(emptyList())
+            }
+            if (hits.isEmpty()) return@runCatching
+            val n = hits.first()
+            // GATE: PortalPad's foreground service is running, i.e. the user has
+            // started PortalPad and a display just connected.
+            //
+            // The first attempt gated on DESKTOP_MODE_ENABLED and never fired
+            // (SH's log: desktopMode=false). That pref is the desktop-WINDOWS
+            // (freeform) master switch, but "Mirror" breaks PortalPad in EVERY
+            // mode — theater needs the separate display just as much — so it was
+            // both wrong and too narrow. serviceRunning is also cheaper: a live
+            // StateFlow read instead of a blocking DataStore read on the event
+            // thread.
+            //
+            // INTERIM STILL: SH wants a dedicated opt-in toggle ("Auto enable
+            // desktop mode for Pixel devices") in the Start page's per-device
+            // block. Swap the gate to it when that lands; do not widen it.
+            val serviceRunning = runCatching {
+                (applicationContext as PortalPadApp).serviceRunning.value
+            }.getOrDefault(false)
+            if (!serviceRunning || !n.isClickable || !n.isEnabled) {
+                Log.w(
+                    TAG,
+                    "CD-DIALOG found $CD_DESKTOP_BUTTON_ID clickable=${n.isClickable} " +
+                        "enabled=${n.isEnabled} serviceRunning=$serviceRunning — no click",
+                )
+                return@runCatching
+            }
+            // Node ACTION_CLICK, never a coordinate tap: survives layout and
+            // locale changes. save_connection_preference ("Don't ask me again")
+            // is deliberately NEVER touched — ticking it would permanently stop
+            // the dialog appearing, destroying a user preference we cannot
+            // restore (see the handoff's one-way-door note).
+            val clicked = n.performAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK,
+            )
+            Log.w(TAG, "CD-DIALOG clicked Desktop → performAction=$clicked")
+        }.onFailure { Log.w(TAG, "CD-DIALOG probe failed", it) }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
         val type = event.eventType
@@ -152,6 +224,8 @@ class PortalPadAccessibilityService : AccessibilityService() {
         // a window change, and would otherwise poison the discriminator).
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val wp = event.packageName?.toString()
+            // Connected-display dialog probe (diagnostic; see the function KDoc).
+            if (wp == "com.android.systemui") probeConnectedDisplayDialog()
             // ── Permission-dialog-on-external recovery ──────────────────────
             // A runtime permission prompt (or similar system dialog) launched
             // from a freeform app INHERITS the app's display — so it lands on
@@ -2560,6 +2634,10 @@ class PortalPadAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "PortalPadA11y"
+
+        /** "Desktop" button on Pixel's connected-display bottom sheet. Matched by
+         *  VIEW ID, never by label (localized, and reworded between versions). */
+        private const val CD_DESKTOP_BUTTON_ID = "com.android.systemui:id/start_desktop_mode"
 
         /** The target field's live selection while the relay is open, published
          *  by the caret back-sync in [onAccessibilityEvent] (start to end).
