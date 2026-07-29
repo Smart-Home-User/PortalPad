@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlin.math.roundToLong
 
 /**
  * Injects mouse, key, and touch events to the system.
@@ -103,6 +104,9 @@ class InputInjector(
         set(value) {
             if (field == value) return
             val old = field
+            // Never carry a held Remote > Swipe touch onto a replacement VD
+            // after a reconnect or screen-off display recreation.
+            if (remoteTouchDragActive) remoteTouchDragEnd()
             field = value
             // Previous display's hover registration is invalid for the new
             // display — next HOVER_MOVE will re-issue HOVER_ENTER on the new
@@ -110,6 +114,8 @@ class InputInjector(
             hoverActive = false
             cachedInputMethodBounds = emptyList()
             lastInputMethodBoundsAt = 0L
+            _cursorOverNativeCaptionHandle.value = false
+            _nativeCaptionDragActive.value = false
             Log.d(TAG, "displayId change $old → $value")
             refreshDisplayMetrics()
             runCatching { repinImePolicy(aggressive = false) }
@@ -187,6 +193,27 @@ class InputInjector(
     @Volatile private var moveCursorStartX = 0f
     @Volatile private var moveCursorStartY = 0f
     @Volatile private var lastMoveResizeAt = 0L
+    // Compatibility edge-resize path. Pixel's PortalPad backdrop is a normal
+    // fullscreen activity behind freeform windows, so injecting a native resize
+    // touch on the OUTSIDE pixel focuses that backdrop and moves the app TO_BACK.
+    // Repeated programmatic resizes also create one WM transition per command,
+    // producing ghosted surfaces and a cursor that outruns the real edge. The
+    // compatibility path therefore moves a lightweight outline during the hold
+    // and applies the real task bounds once on release. Pixel opts in today; the
+    // overlay/service plumbing is device-neutral for future OEM fallbacks.
+    @Volatile private var pixelEdgeResizeActive = false
+    @Volatile private var edgeResizeTaskId = -1
+    @Volatile private var edgeResizeStartLeft = 0
+    @Volatile private var edgeResizeStartTop = 0
+    @Volatile private var edgeResizeStartRight = 0
+    @Volatile private var edgeResizeStartBottom = 0
+    @Volatile private var edgeResizeCursorStartX = 0f
+    @Volatile private var edgeResizeCursorStartY = 0f
+    @Volatile private var edgeResizeLeft = false
+    @Volatile private var edgeResizeRight = false
+    @Volatile private var edgeResizeTop = false
+    @Volatile private var edgeResizeBottom = false
+    @Volatile private var edgeResizePreviewBounds: com.portalpad.app.data.WindowBounds? = null
     // One-shot a11y pinch: accumulate scale; dispatch a 2-stroke pinch on commit.
     private var a11yPinchActive = false
     private var a11yPinchScale = 1f
@@ -216,6 +243,19 @@ class InputInjector(
      *  the top-resize zone, above the content). Caption grabs use the same quick
      *  press-hold engage as the resize edges but move the window 1:1 (no lock). */
     val cursorOnCaption: StateFlow<Boolean> = _onCaption.asStateFlow()
+    private val _cursorOverNativeCaptionHandle = MutableStateFlow(false)
+    /**
+     * True only while the pointer is inside an Android/SystemUI caption-handle
+     * node. This intentionally ignores PortalPad's own top bar even when the two
+     * overlap, allowing that bar to yield before a press reaches the native
+     * green mini bar or expanded caption strip underneath.
+     */
+    val cursorOverNativeCaptionHandle: StateFlow<Boolean> =
+        _cursorOverNativeCaptionHandle.asStateFlow()
+    private val _nativeCaptionDragActive = MutableStateFlow(false)
+    /** True for the lifetime of PortalPad's shell-backed native caption move. */
+    val nativeCaptionDragActive: StateFlow<Boolean> =
+        _nativeCaptionDragActive.asStateFlow()
     // Throttled snapshot of freeform windows — listTasks() hits the task system,
     // so we never call it per-move; geometry runs against this cache.
     @Volatile private var cachedResizeTasks: List<RunningTask> = emptyList()
@@ -284,18 +324,11 @@ class InputInjector(
     @Volatile private var lastDragRateDiag = 0L
     @Volatile private var captionMoveEvents = 0L
     @Volatile private var lastDragRateCount = 0L
-    // DIAG-DRAGPOS (caption drags, ~10 Hz): integrated cursor vs the COMMANDED
-    // window origin, plus raw-input stats for the window between samples.
-    // Purpose: split the "cursor doesn't stay on the green bar" complaint
-    // three ways with ONE capture, measured against what the user sees —
-    //  (a) rawSum/maxStep large & erratic while the hand moved steadily
-    //      = upstream input noise (the cursor itself is jumping);
-    //  (b) cursor steady but the periodic ListTasks readbacks lag cmd
-    //      = the window lagging the cursor (resize path too slow);
-    //  (c) both steady & dOff==0 while the eye still sees an offset
-    //      = the cursor OVERLAY rendering, not the drag path.
-    // dOff is (cursor − cmd) minus the grab offset: exactly 0 unless the
-    // keep-on-screen clamp engaged or the delta math drifted.
+    // DIAG-DRAGPOS (caption drags, ~10 Hz): integrated drag TARGET vs the
+    // COMMANDED window origin, plus raw-input stats between samples. The
+    // rendered cursor is deliberately glued to the most recent command;
+    // dOff measures how far the live target has advanced beyond it. It returns
+    // near zero whenever the next ~11 Hz command catches up.
     @Volatile private var lastDragPosDiag = 0L
     @Volatile private var dragRawSumX = 0f
     @Volatile private var dragRawSumY = 0f
@@ -413,9 +446,30 @@ class InputInjector(
         if (cursorOccludedByInputMethod(refresh = true)) return false
         val x = cursorX
         val y = cursorY
-        return cachedButtonRects.any { r ->
-            x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+        return PortalPadForegroundService.cursorOverTopWindowBarSurface(x, y) ||
+            cachedButtonRects.any { r ->
+                x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+            }
+    }
+
+    /** Synchronous cached hit-test used by top-surface ownership arbitration. */
+    fun isNativeCaptionHandleAt(x: Float, y: Float): Boolean =
+        cachedHandles.any { handle ->
+            x >= handle.rect.left && x <= handle.rect.right &&
+                y >= handle.rect.top && y <= handle.rect.bottom
         }
+
+    /** True when PortalPad's dock layer, rather than an Android app/backdrop,
+     * owns this coordinate. The measured band closes the brief Compose-state
+     * race on entry; modal/folder state covers the dock's expanded windows. */
+    private fun isPortalPadDockSurfaceAt(x: Float, y: Float): Boolean {
+        if (dockModalOpen || folderWindowsOpen > 0 || cursorOverDock) return true
+        val bounds = runCatching {
+            PortalPadApp.instance.dockBandBounds.value
+        }.getOrNull() ?: return false
+        return bounds.size >= 4 &&
+            x >= bounds[0] && x < bounds[2] &&
+            y >= bounds[1] && y < bounds[3]
     }
 
     private fun updateResizeCursor() {
@@ -423,6 +477,9 @@ class InputInjector(
         // before widget/freeform geometry so no covered window can leak a
         // resize or move cursor through it.
         if (cursorOccludedByInputMethod()) {
+            if (_cursorOverNativeCaptionHandle.value) {
+                _cursorOverNativeCaptionHandle.value = false
+            }
             if (_cursorType.value != CursorType.ARROW) _cursorType.value = CursorType.ARROW
             if (_onCaption.value) _onCaption.value = false
             return
@@ -432,6 +489,9 @@ class InputInjector(
         // NOT gated on desktop mode (the layer works regardless of it).
         val editRects = widgetEditRects
         if (editRects.isNotEmpty()) {
+            if (_cursorOverNativeCaptionHandle.value) {
+                _cursorOverNativeCaptionHandle.value = false
+            }
             val t = editRects.firstOrNull { er ->
                 val bb = er.rect
                 cursorX >= bb.left - WIDGET_EDGE_OUT && cursorX <= bb.right + WIDGET_EDGE_OUT &&
@@ -486,11 +546,22 @@ class InputInjector(
         // hidden window's edge (field). Windows aren't interactable behind the
         // layer, so the window cursor model goes fully dormant.
         if (runCatching { PortalPadApp.instance.widgetOverlayOpen.value }.getOrDefault(false)) {
+            if (_cursorOverNativeCaptionHandle.value) {
+                _cursorOverNativeCaptionHandle.value = false
+            }
             if (_cursorType.value != CursorType.ARROW) _cursorType.value = CursorType.ARROW
             if (_onCaption.value) _onCaption.value = false
             return
         }
-        if (!desktopModeEnabled || !usingVd || !activeBackendReady() || cursorOverDock) {
+        if (
+            !desktopModeEnabled ||
+            !usingVd ||
+            !activeBackendReady() ||
+            isPortalPadDockSurfaceAt(cursorX, cursorY)
+        ) {
+            if (_cursorOverNativeCaptionHandle.value) {
+                _cursorOverNativeCaptionHandle.value = false
+            }
             if (_cursorType.value != CursorType.ARROW) _cursorType.value = CursorType.ARROW
             if (_onCaption.value) _onCaption.value = false
             return
@@ -546,10 +617,17 @@ class InputInjector(
         // Resolve the window under the cursor (thin edge margins so the cursor sits on the
         // visible border, not deep in chrome).
         val handles = cachedHandles
+        val overNativeCaptionHandle = handles.any { handle ->
+            cursorX >= handle.rect.left && cursorX <= handle.rect.right &&
+                cursorY >= handle.rect.top && cursorY <= handle.rect.bottom
+        }
+        if (_cursorOverNativeCaptionHandle.value != overNativeCaptionHandle) {
+            _cursorOverNativeCaptionHandle.value = overNativeCaptionHandle
+        }
         val b = cachedResizeTasks.firstNotNullOfOrNull { t ->
             t.bounds?.takeIf { bb ->
-                cursorX >= bb.left - RESIZE_EDGE_OUT && cursorX <= bb.right + RESIZE_GRAB_IN &&
-                    cursorY >= bb.top - RESIZE_TOP_OUT && cursorY <= bb.bottom + RESIZE_GRAB_IN
+                cursorX >= bb.left - RESIZE_EDGE_OUT && cursorX <= bb.right + RESIZE_EDGE_OUT &&
+                    cursorY >= bb.top - RESIZE_TOP_OUT && cursorY <= bb.bottom + RESIZE_EDGE_OUT
             }
         }
         // The caption_handle for the window under the cursor. Its CLICKABLE flag classifies
@@ -562,9 +640,12 @@ class InputInjector(
         val expandedCap = capH != null && !capH.clickable
         // On a tap-only caption control (window buttons / open handle menu)? Never drag there
         // — keyed off the controls' real accessibility bounds, so no window sizing exposes them.
-        val onButton = cachedButtonRects.any { r ->
-            cursorX >= r.left && cursorX <= r.right && cursorY >= r.top && cursorY <= r.bottom
-        }
+        val onButton =
+            PortalPadForegroundService.cursorOverTopWindowBarSurface(cursorX, cursorY) ||
+                cachedButtonRects.any { r ->
+                    cursorX >= r.left && cursorX <= r.right &&
+                        cursorY >= r.top && cursorY <= r.bottom
+                }
         // On the mini green pill? TIGHT: +PILL_OUT sides/top, NOTHING below (the pill menu
         // opens below and must stay tappable). Clickable pill only — never the wide strip.
         // Pill MOVE zone: tap-only while its menu is open (!cachedMenuOpen), and
@@ -605,9 +686,9 @@ class InputInjector(
             onCap = true
         } else if (b != null && !maximized) {
             val nearLeft = cursorX >= b.left - RESIZE_EDGE_OUT && cursorX <= b.left + RESIZE_EDGE_IN
-            val nearRight = cursorX >= b.right - RESIZE_EDGE_IN && cursorX <= b.right + RESIZE_GRAB_IN
+            val nearRight = cursorX >= b.right - RESIZE_EDGE_IN && cursorX <= b.right + RESIZE_EDGE_OUT
             val nearTop = cursorY >= b.top - RESIZE_TOP_OUT && cursorY <= b.top + RESIZE_TOP_IN
-            val nearBottom = cursorY >= b.bottom - RESIZE_EDGE_IN && cursorY <= b.bottom + RESIZE_GRAB_IN
+            val nearBottom = cursorY >= b.bottom - RESIZE_EDGE_IN && cursorY <= b.bottom + RESIZE_EDGE_OUT
             // Caption DRAG body, MINUS the top resize strip (so the very top edge resizes) and
             // MINUS the tap-only buttons. Expanded: the a11y caption_handle strip. No handle at
             // all: geometric top band minus the button zone — but ONLY when no collapsed pill
@@ -859,6 +940,11 @@ class InputInjector(
     // emits [dockRightClickTick] and SKIPS injection, and the dock tile under
     // the cursor opens its own menu in-process. The non-dock path is unchanged.
     @Volatile var cursorOverDock: Boolean = false
+    /** True while the dock host is expanded for any PortalPad-owned modal
+     *  (folder, item menu, reorder/remove, or minimized/open-windows menu).
+     *  These surfaces cover Android windows and wallpaper, so Pixel's backdrop
+     *  protection must never consume their injected taps. */
+    @Volatile var dockModalOpen: Boolean = false
     private val _dockRightClickTick = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val dockRightClickTick: kotlinx.coroutines.flow.SharedFlow<Long> = _dockRightClickTick.asSharedFlow()
 
@@ -1067,6 +1153,28 @@ class InputInjector(
         }
     }
 
+    /**
+     * Two short ticks for a hard control boundary (currently Gesture volume
+     * at 0% / 100%). It uses the same configured haptic preset as [buzz], so
+     * Off remains off and the user's chosen strength remains authoritative.
+     */
+    fun buzzBoundary() {
+        val base = vibrationMs
+        if (base <= 0) return
+        val v = vibrator ?: return
+        runCatching {
+            val pattern = longArrayOf(0L, base.toLong(), 42L, base.toLong())
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                val effect = android.os.VibrationEffect.createWaveform(pattern, -1)
+                val attrs = touchAttrs
+                if (attrs != null) v.vibrate(effect, attrs) else v.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(pattern, -1)
+            }
+        }
+    }
+
     private val _cursorVisible = MutableStateFlow(true)
 
     /**
@@ -1090,11 +1198,22 @@ class InputInjector(
         replay = 0, extraBufferCapacity = 4,
     )
     val clickEvents: SharedFlow<Pair<Float, Float>> = _clickEvents.asSharedFlow()
+    @Volatile private var lastTopBarSurfaceClickAt = 0L
 
     /** Called by leftClick() after a tap is injected. */
     private fun emitClickEvent(x: Float, y: Float) {
         _clickEvents.tryEmit(x to y)
     }
+
+    private fun isTopBarSurfaceAt(x: Float, y: Float): Boolean =
+        PortalPadForegroundService.cursorOverTopWindowBarSurface(x, y)
+
+    private fun markTopBarSurfaceClick() {
+        lastTopBarSurfaceClickAt = SystemClock.uptimeMillis()
+    }
+
+    private fun topBarSurfaceClickWasRecent(): Boolean =
+        SystemClock.uptimeMillis() - lastTopBarSurfaceClickAt <= 650L
 
     private fun refreshDisplayMetrics() = runCatching {
         if (displayId == 0) {
@@ -1166,7 +1285,7 @@ class InputInjector(
         // alone" = gyro going quiet). Forwarding into dragMove keeps ONE
         // integration path — so air-mouse-driven window drags, where phone
         // motion IS the intent, still work.
-        if (captionMoveActive) {
+        if (captionMoveActive || pixelEdgeResizeActive) {
             dragMove(dx, dy)
             return@safe
         }
@@ -1278,10 +1397,184 @@ class InputInjector(
         lastCmdLeft = left; lastCmdTop = top
         val tid = moveTaskId
         val bounds = com.portalpad.app.data.WindowBounds(left, top, left + moveW, top + moveH)
-        // Direct-follow: the cursor setter already published the cursor as it
-        // tracked the finger, so there's no separate "glue" point to republish
-        // — the window simply follows the cursor here.
+        // The input target updates at 150-240 events/s on the Pixel, while
+        // WindowManager can safely accept only ~11 bounds commands/s. Publish
+        // the cursor at this command's original grab point, not at the faster
+        // target, so the cursor and window travel as one object instead of the
+        // cursor visibly racing ahead between commands.
+        lastGlueX = (left + dragGrabOffX).coerceIn(0f, (displayWidth - 1).toFloat())
+        lastGlueY = (top + dragGrabOffY).coerceIn(0f, (displayHeight - 1).toFloat())
+        _cursorPosition.value = Pair(lastGlueX, lastGlueY)
         submitCaptionResize(tid, bounds)
+    }
+
+    /** Start the compatibility outline resize for the glyph currently shown
+     *  on Pixel. Returns false when this isn't a Pixel edge grab, so the normal
+     *  native-touch drag path remains unchanged on Samsung and other devices. */
+    private fun startPixelEdgeResize(): Boolean {
+        if (
+            !desktopModeEnabled ||
+            !usingVd ||
+            !com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice() ||
+            !PortalPadApp.instance.freeform.isReady
+        ) return false
+        val type = _cursorType.value
+        if (
+            type != CursorType.RESIZE_H &&
+            type != CursorType.RESIZE_V &&
+            type != CursorType.RESIZE_NWSE &&
+            type != CursorType.RESIZE_NESW
+        ) return false
+
+        val tasks = runCatching {
+            PortalPadApp.instance.freeform.listTasks(displayId)
+        }.getOrDefault(cachedResizeTasks)
+        val task = tasks.firstOrNull { t ->
+            val b = t.bounds ?: return@firstOrNull false
+            t.visible &&
+                cursorX >= b.left - RESIZE_EDGE_OUT &&
+                cursorX <= b.right + RESIZE_EDGE_OUT &&
+                cursorY >= b.top - RESIZE_TOP_OUT &&
+                cursorY <= b.bottom + RESIZE_EDGE_OUT
+        } ?: return false
+        val b = task.bounds ?: return false
+        val maximized = b.left <= 2 && b.top <= 2 &&
+            b.right >= displayWidth - 2 && b.bottom >= displayHeight - 2
+        if (maximized) return false
+
+        val onLeft =
+            cursorX >= b.left - RESIZE_EDGE_OUT && cursorX <= b.left + RESIZE_EDGE_IN
+        val onRight =
+            cursorX >= b.right - RESIZE_EDGE_IN && cursorX <= b.right + RESIZE_EDGE_OUT
+        val onTop =
+            cursorY >= b.top - RESIZE_TOP_OUT && cursorY <= b.top + RESIZE_TOP_IN
+        val onBottom =
+            cursorY >= b.bottom - RESIZE_EDGE_IN && cursorY <= b.bottom + RESIZE_EDGE_OUT
+        if (!onLeft && !onRight && !onTop && !onBottom) return false
+
+        pixelEdgeResizeActive = true
+        edgeResizeTaskId = task.taskId
+        edgeResizeStartLeft = b.left
+        edgeResizeStartTop = b.top
+        edgeResizeStartRight = b.right
+        edgeResizeStartBottom = b.bottom
+        edgeResizeCursorStartX = cursorX
+        edgeResizeCursorStartY = cursorY
+        edgeResizeLeft = onLeft
+        edgeResizeRight = onRight
+        edgeResizeTop = onTop
+        edgeResizeBottom = onBottom
+        lastMoveResizeAt = 0L
+        lastGlueX = cursorX
+        lastGlueY = cursorY
+        suppressCursorPublish = true
+        edgeResizePreviewBounds = com.portalpad.app.data.WindowBounds(
+            b.left,
+            b.top,
+            b.right,
+            b.bottom,
+        )
+        edgeResizePreviewBounds?.let {
+            PortalPadForegroundService.showCompatibilityResizePreview(it)
+        }
+        runCatching { PortalPadApp.instance.freeform.resetResizePathLog() }
+        clickHaptic()
+        Log.d(
+            TAG,
+            "dragStart PIXEL compatibility-resize task=$edgeResizeTaskId " +
+                "L=$edgeResizeLeft R=$edgeResizeRight " +
+                "T=$edgeResizeTop B=$edgeResizeBottom " +
+                "bounds=[$edgeResizeStartLeft,$edgeResizeStartTop " +
+                "$edgeResizeStartRight,$edgeResizeStartBottom]",
+        )
+        return true
+    }
+
+    /**
+     * Apply the Pixel edge drag's latest cursor delta to the compatibility
+     * outline. This does not resize the real task; the cursor and preview can
+     * therefore move together at full input cadence without WM transitions.
+     */
+    private fun updatePixelEdgeResizePreview(): com.portalpad.app.data.WindowBounds {
+        val dx = (cursorX - edgeResizeCursorStartX).toInt()
+        val dy = (cursorY - edgeResizeCursorStartY).toInt()
+        var left = edgeResizeStartLeft
+        var top = edgeResizeStartTop
+        var right = edgeResizeStartRight
+        var bottom = edgeResizeStartBottom
+        if (edgeResizeLeft) {
+            left = (edgeResizeStartLeft + dx)
+                .coerceIn(0, (edgeResizeStartRight - MIN_SHELL_WINDOW_PX).coerceAtLeast(0))
+        }
+        if (edgeResizeRight) {
+            right = (edgeResizeStartRight + dx)
+                .coerceIn(
+                    (edgeResizeStartLeft + MIN_SHELL_WINDOW_PX).coerceAtMost(displayWidth),
+                    displayWidth,
+                )
+        }
+        if (edgeResizeTop) {
+            top = (edgeResizeStartTop + dy)
+                .coerceIn(0, (edgeResizeStartBottom - MIN_SHELL_WINDOW_PX).coerceAtLeast(0))
+        }
+        if (edgeResizeBottom) {
+            bottom = (edgeResizeStartBottom + dy)
+                .coerceIn(
+                    (edgeResizeStartTop + MIN_SHELL_WINDOW_PX).coerceAtMost(displayHeight),
+                    displayHeight,
+                )
+        }
+        val bounds = com.portalpad.app.data.WindowBounds(left, top, right, bottom)
+        lastGlueX = when {
+            edgeResizeLeft -> left.toFloat()
+            edgeResizeRight -> right.toFloat().coerceAtMost((displayWidth - 1).toFloat())
+            else -> edgeResizeCursorStartX
+        }
+        lastGlueY = when {
+            edgeResizeTop -> top.toFloat()
+            edgeResizeBottom -> bottom.toFloat().coerceAtMost((displayHeight - 1).toFloat())
+            else -> edgeResizeCursorStartY
+        }
+        _cursorPosition.value = Pair(lastGlueX, lastGlueY)
+        edgeResizePreviewBounds = bounds
+        PortalPadForegroundService.updateCompatibilityResizePreview(bounds)
+        return bounds
+    }
+
+    /** Pixel's custom backdrop is a fullscreen activity, not a real launcher.
+     *  A touch on visible empty wallpaper focuses that activity and minimizes
+     *  every freeform window above it. Consume only when we have at least one
+     *  visible window, the point is outside all of their bounds, and no
+     *  PortalPad-owned dock surface owns that coordinate. */
+    private fun shouldConsumePixelWallpaperInput(x: Float, y: Float): Boolean {
+        if (
+            displayId == 0 ||
+            !desktopModeEnabled ||
+            !usingVd ||
+            !com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice()
+        ) return false
+        if (cursorOccludedByInputMethod(refresh = true)) return false
+        val keyboard = extKeyboardBounds
+        if (
+            keyboard != null &&
+            x >= keyboard.left && x < keyboard.right &&
+            y >= keyboard.top && y < keyboard.bottom
+        ) return false
+        if (cursorOverWidgetOverlay) return false
+        // The Pixel backdrop guard runs before the touch is injected. Without
+        // this priority check, a dock click that sits outside the app window is
+        // mislabeled as wallpaper and returned early, so the dock never receives
+        // it (21:28:30-59 field trace). Use both the live Compose hover state and
+        // the dock's measured glass bounds: the latter closes the one-frame race
+        // while the cursor enters the band. A modal owns the whole expanded dock
+        // window so outside taps can dismiss it normally.
+        if (isPortalPadDockSurfaceAt(x, y)) return false
+        val visibleWindows = cachedResizeTasks.filter { it.visible && it.bounds != null }
+        if (visibleWindows.isEmpty()) return false
+        return visibleWindows.none { task ->
+            val b = task.bounds ?: return@none false
+            x >= b.left && x < b.right && y >= b.top && y < b.bottom
+        }
     }
 
     // ── Coalescing resize submitter ────────────────────────────────────────
@@ -1400,6 +1693,21 @@ class InputInjector(
                     "(${cursorX.toInt()},${cursorY.toInt()}); forwarding ordinary drag",
             )
         }
+        if (!captionMove && !windowChromeOccluded && startPixelEdgeResize()) {
+            return@safe
+        }
+        if (
+            !captionMove &&
+            !windowChromeOccluded &&
+            shouldConsumePixelWallpaperInput(cursorX, cursorY)
+        ) {
+            Log.d(
+                TAG,
+                "dragStart CONSUMED Pixel wallpaper " +
+                    "display=$displayId (${cursorX.toInt()},${cursorY.toInt()})",
+            )
+            return@safe
+        }
         if (useA11y("drag")) {
             a11yDragActive = true
             a11yDragStartX = cursorX
@@ -1440,6 +1748,7 @@ class InputInjector(
             val b = task?.bounds
             if (task != null && b != null) {
                 captionMoveActive = true
+                _nativeCaptionDragActive.value = true
                 // Every drag logs its resize path (see resetResizePathLog).
                 runCatching { PortalPadApp.instance.freeform.resetResizePathLog() }
                 moveTaskId = task.taskId
@@ -1455,6 +1764,13 @@ class InputInjector(
                 dragGrabOffX = cursorX - moveStartLeft
                 dragGrabOffY = cursorY - moveStartTop
                 lastCmdLeft = moveStartLeft; lastCmdTop = moveStartTop
+                lastGlueX = cursorX
+                lastGlueY = cursorY
+                // Keep integrating the full-rate input into cursorX/Y for the
+                // window target, but stop publishing those faster coordinates.
+                // postCaptionMoveResize publishes the matching grab point at
+                // the same cadence as the window commands.
+                suppressCursorPublish = true
                 clickHaptic()
                 Log.d(TAG, "dragStart CAPTION shell-move task=$moveTaskId from=($moveStartLeft,$moveStartTop) size=${moveW}x$moveH")
                 Log.d(TAG, "DIAG-DRAGPOS start cursor=(${cursorX.toInt()},${cursorY.toInt()}) grabOff=(${dragGrabOffX.toInt()},${dragGrabOffY.toInt()})")
@@ -1486,17 +1802,20 @@ class InputInjector(
             // Focused = the task whose bounds contain the cursor (topmost wins;
             // listTasks is roughly front-to-back, so first match is fine).
             val b = tasks.firstNotNullOfOrNull { it.bounds?.takeIf { bb ->
-                cursorX >= bb.left - RESIZE_EDGE_OUT && cursorX <= bb.right + RESIZE_GRAB_IN &&
-                    cursorY >= bb.top - RESIZE_GRAB_IN && cursorY <= bb.bottom + RESIZE_GRAB_IN
+                cursorX >= bb.left - RESIZE_EDGE_OUT && cursorX <= bb.right + RESIZE_EDGE_OUT &&
+                    cursorY >= bb.top - RESIZE_TOP_OUT && cursorY <= bb.bottom + RESIZE_EDGE_OUT
             } }
             if (b != null) {
-                // Forgiving grab: thin INSIDE the top (title-bar grab stays a move)
-                // but generous OUTSIDE the top/right/bottom, where there's only
-                // wallpaper. left stays generous inside.
-                val nearLeft = cursorX >= b.left - RESIZE_EDGE_OUT && cursorX <= b.left + RESIZE_GRAB_IN
-                val nearRight = cursorX >= b.right - RESIZE_GRAB_IN && cursorX <= b.right + RESIZE_GRAB_IN
-                val nearTop = cursorY >= b.top - RESIZE_GRAB_IN && cursorY <= b.top + RESIZE_TOP_IN
-                val nearBottom = cursorY >= b.bottom - RESIZE_GRAB_IN && cursorY <= b.bottom + RESIZE_GRAB_IN
+                // Match the visible cursor strips exactly. A drag must never
+                // become a resize while the user still sees an arrow.
+                val nearLeft =
+                    cursorX >= b.left - RESIZE_EDGE_OUT && cursorX <= b.left + RESIZE_EDGE_IN
+                val nearRight =
+                    cursorX >= b.right - RESIZE_EDGE_IN && cursorX <= b.right + RESIZE_EDGE_OUT
+                val nearTop =
+                    cursorY >= b.top - RESIZE_TOP_OUT && cursorY <= b.top + RESIZE_TOP_IN
+                val nearBottom =
+                    cursorY >= b.bottom - RESIZE_EDGE_IN && cursorY <= b.bottom + RESIZE_EDGE_OUT
                 // left/top are INCLUSIVE coords (first pixel inside the window), so
                 // landing exactly on them touches app content and won't resize.
                 // Nudge the touch-down 1px OUTSIDE into Android's resize region —
@@ -1564,13 +1883,23 @@ class InputInjector(
     }
 
     fun dragMove(dx: Float, dy: Float) = safe {
+        if (pixelEdgeResizeActive) {
+            val sx = dx * cursorSpeed
+            val sy = dy * cursorSpeed
+            if (edgeResizeLeft || edgeResizeRight) {
+                cursorX = (cursorX + sx).coerceIn(0f, (displayWidth - 1).toFloat())
+            }
+            if (edgeResizeTop || edgeResizeBottom) {
+                cursorY = (cursorY + sy).coerceIn(0f, (displayHeight - 1).toFloat())
+            }
+            updatePixelEdgeResizePreview()
+            return@safe
+        }
         if (captionMoveActive) {
-            // Direct-follow: the cursor tracks the finger 1:1 and the window
-            // follows the cursor. This is the ORIGINAL model — the glue /
-            // coalescing / smoothing / velocity-clamp layers added on top of
-            // it each chased a "bounce" that turned out to be upstream input
-            // noise, and each added its own feel problems (lag, rubber-band,
-            // visible detach). Reverted to simple and direct on purpose.
+            // Keep the full-rate finger target for accurate final placement.
+            // Its setters are publication-suppressed during a caption move;
+            // postCaptionMoveResize renders the cursor at the window's matching
+            // grab point on each safe WindowManager command instead.
             cursorX = (cursorX + dx * cursorSpeed).coerceIn(0f, (displayWidth - 1).toFloat())
             cursorY = (cursorY + dy * cursorSpeed).coerceIn(0f, (displayHeight - 1).toFloat())
             captionMoveEvents++
@@ -1652,9 +1981,45 @@ class InputInjector(
     }
 
     fun dragEnd() = safe {
+        if (pixelEdgeResizeActive) {
+            val finalBounds = updatePixelEdgeResizePreview()
+            pixelEdgeResizeActive = false
+            cursorX = lastGlueX
+            cursorY = lastGlueY
+            suppressCursorPublish = false
+            _cursorPosition.value = Pair(cursorX, cursorY)
+            val taskId = edgeResizeTaskId
+            edgeResizeTaskId = -1
+            edgeResizeLeft = false
+            edgeResizeRight = false
+            edgeResizeTop = false
+            edgeResizeBottom = false
+            edgeResizePreviewBounds = null
+            lastResizeTaskCacheAt = 0L
+            // Exactly one real task resize. Keep the final outline up briefly
+            // while Pixel applies its bounds transition, then remove it.
+            submitCaptionResize(taskId, finalBounds)
+            PortalPadForegroundService.finishCompatibilityResizePreview()
+            Log.d(
+                TAG,
+                "dragEnd PIXEL compatibility-resize -> " +
+                    "cursor=(${cursorX.toInt()},${cursorY.toInt()}) " +
+                    "bounds=[${finalBounds.left},${finalBounds.top} " +
+                    "${finalBounds.right},${finalBounds.bottom}]",
+            )
+            return@safe
+        }
         if (captionMoveActive) {
             captionMoveActive = false
+            _nativeCaptionDragActive.value = false
             postCaptionMoveResize() // land the final position exactly
+            // Resume normal cursor publication from the point the user just
+            // saw attached to the final window command. Without this sync, the
+            // hidden full-rate target could reappear on release as a jump.
+            cursorX = lastGlueX
+            cursorY = lastGlueY
+            suppressCursorPublish = false
+            _cursorPosition.value = Pair(cursorX, cursorY)
             moveTaskId = -1
             // The pill just MOVED with its window: the cached handle rect now
             // points at the pill's OLD position, and the 250ms scan + 600ms
@@ -1935,11 +2300,28 @@ class InputInjector(
         }
         // Notify desktop-mode window controls of the click coordinate (used for
         // click-to-grab window move/resize). Cheap no-op when nothing observes.
+        val topBarSurfaceClick = isTopBarSurfaceAt(x.toFloat(), y.toFloat())
         emitClickEvent(x.toFloat(), y.toFloat())
+        // PortalPad's bar is a coordinate-driven, non-touchable overlay. Once
+        // its observer receives the click, do not inject the same tap through
+        // to Android caption chrome underneath.
+        if (topBarSurfaceClick) {
+            markTopBarSurfaceClick()
+            Log.d(TAG, "Left click CONSUMED PortalPad top-bar surface ($x,$y)")
+            return@safe
+        }
         // DeX-style Recents purge for SAMSUNG's own close controls (caption X /
         // pill-menu X) — SystemUI-owned buttons whose clicks never route
         // through FreeformManager.close.
         maybePurgeClosedTask(x.toFloat(), y.toFloat())
+        // Pixel's backdrop is a normal fullscreen activity. Let PortalPad's
+        // coordinate observers (dock/top bar/etc.) see the click above, but do
+        // not inject a touch into genuinely empty wallpaper while a window is
+        // visible: focusing the backdrop moves that window TO_BACK.
+        if (shouldConsumePixelWallpaperInput(x.toFloat(), y.toFloat())) {
+            Log.d(TAG, "Left click CONSUMED Pixel wallpaper display=$displayId ($x,$y)")
+            return@safe
+        }
         // A click on the external display can open/close the pill menu, which
         // changes the whole zone model (the pill stops being a drag target
         // while its menu is up). Invalidate the TTL cache now AND after the
@@ -2060,7 +2442,12 @@ class InputInjector(
      * state is cleared before the touch sequence — otherwise Android's input
      * dispatcher may reject or misroute the touch.
      */
-    fun rightClick() = safe {
+    fun rightClick() = rightClickInternal(emitHaptic = true)
+
+    /** Gesture Pointer already emits its firm hold-confirmation at activation. */
+    fun rightClickWithoutHaptic() = rightClickInternal(emitHaptic = false)
+
+    private fun rightClickInternal(emitHaptic: Boolean) = safe {
         // A hold over the keyboard's seek buttons already streamed continuous
         // seeking - the release-time hold classification must not ALSO fire a
         // long-press tap there (it would land as one extra seek step).
@@ -2069,7 +2456,7 @@ class InputInjector(
         ) {
             return@safe
         }
-        clickHaptic()
+        if (emitHaptic) clickHaptic()
         // If the cursor is over PortalPad's own dock overlay, handle the
         // right-click IN-PROCESS (open the item menu) and skip injection — an
         // injected long-press reaches the dock as a tap and would just launch.
@@ -2091,6 +2478,14 @@ class InputInjector(
             return@safe
         }
         val x = cursorX.toInt(); val y = cursorY.toInt()
+        if (isTopBarSurfaceAt(x.toFloat(), y.toFloat())) {
+            Log.d(TAG, "Right click CONSUMED PortalPad top-bar surface ($x,$y)")
+            return@safe
+        }
+        if (shouldConsumePixelWallpaperInput(x.toFloat(), y.toFloat())) {
+            Log.d(TAG, "Right click CONSUMED Pixel wallpaper display=$displayId ($x,$y)")
+            return@safe
+        }
         // Accessibility fallback (see leftClick): on an untrusted display, dispatch
         // the long-press through the a11y framework so it lands in foreign apps.
         if (displayId != 0 && (!usingVd || !activeBackendReady())) {
@@ -2159,7 +2554,21 @@ class InputInjector(
         if (displayId != 0) {
             PortalPadApp.instance.lastGlassesTapAt = android.os.SystemClock.elapsedRealtime()
         }
+        // The eager first tap already activated and consumed the PortalPad
+        // control. Do not dispatch the double-tap completion underneath a bar
+        // that may have hidden itself after that action.
+        if (
+            isTopBarSurfaceAt(x.toFloat(), y.toFloat()) ||
+            topBarSurfaceClickWasRecent()
+        ) {
+            Log.d(TAG, "Double click CONSUMED after PortalPad top-bar surface ($x,$y)")
+            return@safe
+        }
         emitClickEvent(x.toFloat(), y.toFloat())
+        if (shouldConsumePixelWallpaperInput(x.toFloat(), y.toFloat())) {
+            Log.d(TAG, "Double click CONSUMED Pixel wallpaper display=$displayId ($x,$y)")
+            return@safe
+        }
         // Accessibility fallback (see leftClick) — previously MISSING here:
         // singles routed a11y and landed while doubles went Shizuku-touch into
         // the untrusted display and vanished, i.e. "double tap reads as single
@@ -2320,7 +2729,11 @@ class InputInjector(
     // at the centre of the external display (for apps that ignore D-pad keys),
     // and OK becomes a tap / long-press at that centre. Mirrors the backend
     // dispatch used by scroll() / tapAt() / rightClick().
-    private fun remoteSwipe(dx: Float, dy: Float) = safe {
+    private fun remoteSwipe(
+        dx: Float,
+        dy: Float,
+        durationMs: Long = 180L,
+    ) = safe {
         val cx = displayWidth / 2f
         val cy = displayHeight / 2f
         val ex = (cx + dx).coerceIn(0f, (displayWidth - 1).toFloat())
@@ -2328,22 +2741,326 @@ class InputInjector(
         when (val backend = PortalPadApp.instance.clickBackend) {
             is ClickBackend.ShizukuUserService -> {
                 if (!backend.backend.isReady) return@safe
-                backend.backend.swipe(displayId, cx, cy, ex, ey, durationMs = 80L)
+                backend.backend.swipe(displayId, cx, cy, ex, ey, durationMs = durationMs)
             }
             is ClickBackend.Shell -> {
                 if (!backend.access.isReady) return@safe
                 backend.access.execShell(
-                    "input ${displayFlag()}swipe ${cx.toInt()} ${cy.toInt()} ${ex.toInt()} ${ey.toInt()} 80",
+                    "input ${displayFlag()}swipe ${cx.toInt()} ${cy.toInt()} " +
+                        "${ex.toInt()} ${ey.toInt()} $durationMs",
                 )
             }
         }
     }
 
-    /** Scroll-mode arrows. "Down" reveals content below (finger swipes up). */
-    fun remoteScrollDown() = remoteSwipe(0f, -displayHeight / 3f)
-    fun remoteScrollUp() = remoteSwipe(0f, displayHeight / 3f)
-    fun remoteScrollRight() = remoteSwipe(-displayWidth / 3f, 0f)
-    fun remoteScrollLeft() = remoteSwipe(displayWidth / 3f, 0f)
+    /**
+     * One-shot Remote scrolls are intentionally short and slow enough to avoid
+     * a large fling. This makes carousels and compact lists (Netflix, streaming
+     * launchers, etc.) practical to navigate one controlled movement at a time.
+     * "Down" reveals content below, so the injected finger travels upward.
+     */
+    private fun remoteScrollScale(strength: Float): Float =
+        strength.coerceIn(0.65f, 1.15f)
+
+    private fun remoteScrollDuration(strength: Float): Long {
+        val normalized = (remoteScrollScale(strength) - 0.65f) / 0.50f
+        return (280f - normalized * 100f).roundToLong().coerceIn(180L, 280L)
+    }
+
+    fun remoteScrollDown(strength: Float = 1f) {
+        val scale = remoteScrollScale(strength)
+        remoteSwipe(0f, -displayHeight / 8f * scale, remoteScrollDuration(strength))
+    }
+
+    fun remoteScrollUp(strength: Float = 1f) {
+        val scale = remoteScrollScale(strength)
+        remoteSwipe(0f, displayHeight / 8f * scale, remoteScrollDuration(strength))
+    }
+
+    fun remoteScrollRight(strength: Float = 1f) {
+        val scale = remoteScrollScale(strength)
+        remoteSwipe(-displayWidth / 8f * scale, 0f, remoteScrollDuration(strength))
+    }
+
+    fun remoteScrollLeft(strength: Float = 1f) {
+        val scale = remoteScrollScale(strength)
+        remoteSwipe(displayWidth / 8f * scale, 0f, remoteScrollDuration(strength))
+    }
+
+    /**
+     * Held Remote scrolls use small wheel deltas at the display center. Unlike
+     * repeatedly injecting touch swipes, these add no fling momentum and stop
+     * as soon as the phone-side hold ends. The 0.36 notch paired with the
+     * gesture surface's 60ms repeat is modestly faster than the original
+     * 0.32/70ms cadence without creating an asynchronous swipe backlog.
+     */
+    private fun remoteHeldScroll(vNotches: Float, hNotches: Float) = safe {
+        val backend = PortalPadApp.instance.activeBoundBackend
+        if (backend != null && backend.isReady) {
+            backend.injectScroll(
+                displayWidth / 2f,
+                displayHeight / 2f,
+                vNotches,
+                hNotches,
+                displayId,
+            )
+        }
+    }
+
+    fun remoteHeldScrollDown() = remoteHeldScroll(vNotches = -0.36f, hNotches = 0f)
+    fun remoteHeldScrollUp() = remoteHeldScroll(vNotches = 0.36f, hNotches = 0f)
+    fun remoteHeldScrollRight() = remoteHeldScroll(vNotches = 0f, hNotches = 0.36f)
+    fun remoteHeldScrollLeft() = remoteHeldScroll(vNotches = 0f, hNotches = -0.36f)
+
+    // Live Remote > Gesture > Swipe touch. This is deliberately separate from
+    // the cursor/window drag state: it never moves the PortalPad cursor or
+    // participates in resize/caption hit testing.
+    @Volatile private var remoteTouchDragActive = false
+    @Volatile private var remoteTouchDragDownTime = 0L
+    @Volatile private var remoteTouchDragDisplayId = 0
+    @Volatile private var remoteTouchDragX = 0f
+    @Volatile private var remoteTouchDragY = 0f
+    @Volatile private var remoteTouchDragLeft = 0f
+    @Volatile private var remoteTouchDragTop = 0f
+    @Volatile private var remoteTouchDragRight = 0f
+    @Volatile private var remoteTouchDragBottom = 0f
+    @Volatile private var remoteTouchDragBackend: BoundShellBackend? = null
+
+    /**
+     * Begin a literal touchscreen gesture in the foreground app once the phone
+     * movement crosses Swipe's direction threshold. The accumulated phone
+     * displacement is mapped proportionally into that app, then subsequent MOVE
+     * events follow the finger until release. Returns false when the bound
+     * privileged backend is unavailable; the UI then falls back to the bounded
+     * one-shot swipe.
+     */
+    @Synchronized
+    fun remoteTouchDragBegin(initialDxFraction: Float, initialDyFraction: Float): Boolean {
+        if (remoteTouchDragActive) remoteTouchDragEnd()
+        val backend = PortalPadApp.instance.activeBoundBackend
+            ?.takeIf { it.isReady }
+            ?: return false
+        return try {
+            val appBounds = PortalPadAccessibilityService.instance
+                ?.let { runCatching { it.foregroundAppWindowBounds(displayId) }.getOrNull() }
+            val left = appBounds?.left?.toFloat() ?: 0f
+            val top = appBounds?.top?.toFloat() ?: 0f
+            val right = appBounds?.right?.toFloat() ?: displayWidth.toFloat()
+            val bottom = appBounds?.bottom?.toFloat() ?: displayHeight.toFloat()
+            val width = (right - left).coerceAtLeast(1f)
+            val height = (bottom - top).coerceAtLeast(1f)
+            // A small inset keeps a continued drag from leaking into a window
+            // resize edge, caption control, or the display boundary.
+            val insetX = (width * 0.04f)
+                .coerceAtMost(32f)
+                .coerceAtMost(width / 2f)
+            val insetY = (height * 0.04f)
+                .coerceAtMost(32f)
+                .coerceAtMost(height / 2f)
+            remoteTouchDragLeft = left + insetX
+            remoteTouchDragTop = top + insetY
+            remoteTouchDragRight = right - insetX
+            remoteTouchDragBottom = bottom - insetY
+
+            val cx = left + width / 2f
+            val cy = top + height / 2f
+            // Direction may lock after one unusually large phone event. Cap
+            // that first external MOVE more tightly than the old delayed hold
+            // path so a fast initial sample cannot recreate a multi-card fling.
+            // Later live MOVE events still follow the finger at the UI's damped
+            // gain.
+            val offsetX = initialDxFraction.coerceIn(-0.12f, 0.12f) * width
+            val offsetY = initialDyFraction.coerceIn(-0.12f, 0.12f) * height
+            val sx = (cx - offsetX / 2f).coerceIn(remoteTouchDragLeft, remoteTouchDragRight)
+            val sy = (cy - offsetY / 2f).coerceIn(remoteTouchDragTop, remoteTouchDragBottom)
+            val ex = (cx + offsetX / 2f).coerceIn(remoteTouchDragLeft, remoteTouchDragRight)
+            val ey = (cy + offsetY / 2f).coerceIn(remoteTouchDragTop, remoteTouchDragBottom)
+            val now = SystemClock.uptimeMillis()
+
+            pauseHoverForTouch(sx, sy)
+            if (
+                !backend.pointer(
+                    action = MotionEvent.ACTION_DOWN,
+                    x = sx,
+                    y = sy,
+                    displayId = displayId,
+                    source = InputDevice.SOURCE_TOUCHSCREEN,
+                    buttonState = 0,
+                    downTime = now,
+                )
+            ) {
+                resumeHoverAfterTouch()
+                return false
+            }
+
+            remoteTouchDragActive = true
+            remoteTouchDragDownTime = now
+            remoteTouchDragDisplayId = displayId
+            remoteTouchDragBackend = backend
+            remoteTouchDragX = ex
+            remoteTouchDragY = ey
+            backend.pointer(
+                action = MotionEvent.ACTION_MOVE,
+                x = ex,
+                y = ey,
+                displayId = displayId,
+                source = InputDevice.SOURCE_TOUCHSCREEN,
+                buttonState = 0,
+                downTime = now,
+            )
+            Log.d(
+                TAG,
+                "remote swipe drag BEGIN display=$displayId " +
+                    "(${sx.toInt()},${sy.toInt()}) -> (${ex.toInt()},${ey.toInt()})",
+            )
+            true
+        } catch (t: Throwable) {
+            remoteTouchDragActive = false
+            remoteTouchDragDownTime = 0L
+            remoteTouchDragBackend = null
+            resumeHoverAfterTouch()
+            Log.e(TAG, "remote swipe drag begin failed", t)
+            false
+        }
+    }
+
+    /** Continue the live touch using phone-surface movement normalized to the
+     *  gesture pad. Both axes follow the finger after the initial direction is
+     *  recognized, which keeps sliders, maps, and other draggables natural. */
+    @Synchronized
+    fun remoteTouchDragMove(dxFraction: Float, dyFraction: Float) {
+        if (!remoteTouchDragActive) return
+        val backend = remoteTouchDragBackend
+        if (backend == null || !backend.isReady) {
+            remoteTouchDragEnd()
+            return
+        }
+        try {
+            val width = (remoteTouchDragRight - remoteTouchDragLeft).coerceAtLeast(1f)
+            val height = (remoteTouchDragBottom - remoteTouchDragTop).coerceAtLeast(1f)
+            val nextX = (remoteTouchDragX + dxFraction * width)
+                .coerceIn(remoteTouchDragLeft, remoteTouchDragRight)
+            val nextY = (remoteTouchDragY + dyFraction * height)
+                .coerceIn(remoteTouchDragTop, remoteTouchDragBottom)
+            if (kotlin.math.abs(nextX - remoteTouchDragX) < 0.25f &&
+                kotlin.math.abs(nextY - remoteTouchDragY) < 0.25f
+            ) {
+                return
+            }
+            remoteTouchDragX = nextX
+            remoteTouchDragY = nextY
+            backend.pointer(
+                action = MotionEvent.ACTION_MOVE,
+                x = nextX,
+                y = nextY,
+                displayId = remoteTouchDragDisplayId,
+                source = InputDevice.SOURCE_TOUCHSCREEN,
+                buttonState = 0,
+                downTime = remoteTouchDragDownTime,
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "remote swipe drag move failed", t)
+            remoteTouchDragEnd()
+        }
+    }
+
+    /** Lift the live external finger. Safe and idempotent for gesture
+     * cancellation, a second finger, activity teardown, and display changes. */
+    @Synchronized
+    fun remoteTouchDragEnd() {
+        if (!remoteTouchDragActive) return
+        val backend = remoteTouchDragBackend
+        val x = remoteTouchDragX
+        val y = remoteTouchDragY
+        val targetDisplay = remoteTouchDragDisplayId
+        val touchDownTime = remoteTouchDragDownTime
+        try {
+            if (backend?.isReady == true) {
+                backend.pointer(
+                    action = MotionEvent.ACTION_UP,
+                    x = x,
+                    y = y,
+                    displayId = targetDisplay,
+                    source = InputDevice.SOURCE_TOUCHSCREEN,
+                    buttonState = 0,
+                    downTime = touchDownTime,
+                )
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "remote swipe drag end failed", t)
+        } finally {
+            remoteTouchDragActive = false
+            remoteTouchDragDownTime = 0L
+            remoteTouchDragBackend = null
+            resumeHoverAfterTouch()
+        }
+        Log.d(TAG, "remote swipe drag END display=$targetDisplay (${x.toInt()},${y.toInt()})")
+    }
+
+    /**
+     * Literal touch swipe for Remote > Gesture > Swipe. Unlike Scroll, the
+     * injected finger travels in the same direction as the user's finger. Use
+     * a short, distance-timed stroke so app carousels move deliberately instead
+     * of interpreting it as a high-momentum fling. The path stays inside the
+     * foreground freeform window when accessibility can resolve it, with the
+     * full display as a safe fallback.
+     */
+    private fun remoteTouchSwipe(
+        horizontal: Int,
+        vertical: Int,
+        strength: Float,
+    ) = safe {
+        val appBounds = PortalPadAccessibilityService.instance
+            ?.let { runCatching { it.foregroundAppWindowBounds(displayId) }.getOrNull() }
+        val left = appBounds?.left?.toFloat() ?: 0f
+        val top = appBounds?.top?.toFloat() ?: 0f
+        val right = appBounds?.right?.toFloat() ?: displayWidth.toFloat()
+        val bottom = appBounds?.bottom?.toFloat() ?: displayHeight.toFloat()
+        val width = (right - left).coerceAtLeast(1f)
+        val height = (bottom - top).coerceAtLeast(1f)
+        val cx = left + width / 2f
+        val cy = top + height / 2f
+        // Finger distance and speed choose a narrow 14–20% travel range.
+        // Strong clamping keeps a fast phone swipe from becoming the large
+        // multi-item fling that the controlled Swipe preset is meant to avoid.
+        val travelFraction = (0.18f + (strength - 1f) * 0.10f).coerceIn(0.14f, 0.20f)
+        val travelX = width * travelFraction
+        val travelY = height * travelFraction
+        val travel = if (horizontal != 0) travelX else travelY
+        val speedScale = strength.coerceIn(0.80f, 1.20f)
+        val durationMs = (travel / 0.7f / speedScale)
+            .roundToLong()
+            .coerceIn(220L, 420L)
+        val sx = cx - horizontal * travelX / 2f
+        val sy = cy - vertical * travelY / 2f
+        val ex = cx + horizontal * travelX / 2f
+        val ey = cy + vertical * travelY / 2f
+        when (val backend = PortalPadApp.instance.clickBackend) {
+            is ClickBackend.ShizukuUserService -> {
+                if (!backend.backend.isReady) return@safe
+                backend.backend.swipe(displayId, sx, sy, ex, ey, durationMs = durationMs)
+            }
+            is ClickBackend.Shell -> {
+                if (!backend.access.isReady) return@safe
+                backend.access.execShell(
+                    "input ${displayFlag()}swipe ${sx.toInt()} ${sy.toInt()} " +
+                        "${ex.toInt()} ${ey.toInt()} $durationMs",
+                )
+            }
+        }
+    }
+
+    fun remoteTouchSwipeUp(strength: Float = 1f) =
+        remoteTouchSwipe(horizontal = 0, vertical = -1, strength = strength)
+
+    fun remoteTouchSwipeDown(strength: Float = 1f) =
+        remoteTouchSwipe(horizontal = 0, vertical = 1, strength = strength)
+
+    fun remoteTouchSwipeLeft(strength: Float = 1f) =
+        remoteTouchSwipe(horizontal = -1, vertical = 0, strength = strength)
+
+    fun remoteTouchSwipeRight(strength: Float = 1f) =
+        remoteTouchSwipe(horizontal = 1, vertical = 0, strength = strength)
 
     /** Tap point for the scroll-mode / reader center tap: the centre of the
      *  foreground app window on the injection display, or the display centre when
@@ -2366,8 +3083,7 @@ class InputInjector(
 
     /** Scroll-mode long-press OK: a touch long-press at the centre. */
     fun remoteCenterLongPress() = safe {
-        val x = displayWidth / 2f
-        val y = displayHeight / 2f
+        val (x, y) = centerTapPoint()
         when (val backend = PortalPadApp.instance.clickBackend) {
             is ClickBackend.ShizukuUserService -> {
                 if (!backend.backend.isReady) return@safe
@@ -2462,8 +3178,15 @@ class InputInjector(
 
     // ─────────────────────────── keys ───────────────────────────
 
-    fun pressKey(keycode: Int, repin: Boolean = true) = safe {
-        clickHaptic()
+    fun pressKey(keycode: Int, repin: Boolean = true) =
+        pressKeyInternal(keycode, repin, emitHaptic = true)
+
+    private fun pressKeyInternal(
+        keycode: Int,
+        repin: Boolean,
+        emitHaptic: Boolean,
+    ) = safe {
+        if (emitHaptic) clickHaptic()
         // Run the actual injection off the UI thread so the button's visual
         // feedback stays instant while the key is delivered in the background.
         val backend = PortalPadApp.instance.clickBackend
@@ -2593,6 +3316,8 @@ class InputInjector(
     }
 
     fun back() = pressKey(KeyEvent.KEYCODE_BACK, repin = false)
+    fun backWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_BACK, repin = false, emitHaptic = false)
 
     /**
      * Back that won't black out the wallpaper. Pressing Back at the bare
@@ -2632,11 +3357,21 @@ class InputInjector(
     fun dpadDown() = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, repin = false)
     fun dpadLeft() = pressKey(KeyEvent.KEYCODE_DPAD_LEFT, repin = false)
     fun dpadRight() = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, repin = false)
+    fun dpadUpWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_DPAD_UP, repin = false, emitHaptic = false)
+    fun dpadDownWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_DPAD_DOWN, repin = false, emitHaptic = false)
+    fun dpadLeftWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_DPAD_LEFT, repin = false, emitHaptic = false)
+    fun dpadRightWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_DPAD_RIGHT, repin = false, emitHaptic = false)
 
     // Reader page-flip keys (focus-following, so they work in freeform windows).
     fun pageUp() = pressKey(KeyEvent.KEYCODE_PAGE_UP, repin = false)
     fun pageDown() = pressKey(KeyEvent.KEYCODE_PAGE_DOWN, repin = false)
     fun dpadCenter() = pressKey(KeyEvent.KEYCODE_DPAD_CENTER, repin = false)
+    fun dpadCenterWithoutHaptic() =
+        pressKeyInternal(KeyEvent.KEYCODE_DPAD_CENTER, repin = false, emitHaptic = false)
     fun enter() = pressKey(KeyEvent.KEYCODE_ENTER)
 
     // Programmable shortcut keys — visually colored Red/Green/Yellow/Blue on
@@ -3092,10 +3827,9 @@ class InputInjector(
         // Height of the freeform caption strip (below the top-resize zone) that a
         // grab treats as "move the window". Android captions run ~40–48px; tunable.
         private const val CAPTION_STRIP_H = 52f
-        // The resize GRAB zone is more forgiving than the arrow strip so you don't
-        // have to be pixel-perfect. Applied inward on left/right/bottom; the top
-        // stays thin (RESIZE_EDGE_IN) so title-bar grabs remain clean moves.
-        private const val RESIZE_GRAB_IN = 30f
+        // Direct Pixel edge-resize minimum. Matches the existing top-bar resize
+        // proxy so both PortalPad resizing paths clamp consistently.
+        private const val MIN_SHELL_WINDOW_PX = 320
         // Margin around the collapsed caption handle pill that still counts as "on the
         // handle" — makes the small pill easier to land the cursor on. Asymmetric:
         // the pill is only ~33px tall and sits dead-center on the window's full-width

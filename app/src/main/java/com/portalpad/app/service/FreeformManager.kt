@@ -4,6 +4,9 @@ import android.util.Log
 import com.portalpad.app.PortalPadApp
 import com.portalpad.app.data.RunningTask
 import com.portalpad.app.data.WindowBounds
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 
 /**
@@ -88,6 +91,18 @@ class FreeformManager(private val accessProvider: () -> ElevatedAccess) {
      *  taskId-keyed state) — keyed by our own synthetic, stable id. */
     data class ClosedWindow(val id: Int, val packageName: String, val bounds: WindowBounds?)
     private val closedWindows = java.util.concurrent.ConcurrentHashMap<Int, ClosedWindow>()
+    private val closedWindowsLock = Any()
+    private val _closedMinimizedWindows = MutableStateFlow<List<ClosedWindow>>(emptyList())
+    /**
+     * Live close-minimized registry, oldest first.
+     *
+     * This is PortalPad-owned state, not Android task state: removing an entry
+     * does not change Android's task list, so task polling cannot notify the
+     * dock. Publishing every mutation lets the minimized bar remove an X'd row
+     * immediately on every device.
+     */
+    val closedMinimizedWindows: StateFlow<List<ClosedWindow>> =
+        _closedMinimizedWindows.asStateFlow()
     // Synthetic ids for close-minimized windows start at 1_000_000 so they never
     // collide with REAL Android task ids (which stay well below that). The dock's
     // restore/close handlers use isClosedId() to branch: a close-model id relaunches
@@ -100,11 +115,19 @@ class FreeformManager(private val accessProvider: () -> ElevatedAccess) {
     fun isClosedId(id: Int): Boolean = id >= 1_000_000
 
     /** Snapshot of close-minimized windows, oldest first (for the dock menu). */
-    fun closedMinimizedList(): List<ClosedWindow> = closedWindows.values.sortedBy { it.id }
+    fun closedMinimizedList(): List<ClosedWindow> = _closedMinimizedWindows.value
 
     /** Drop a close-minimized entry without relaunching — the dock menu's ✕. The
      *  window is already closed, so this just forgets it. */
-    fun forgetClosed(id: Int) { closedWindows.remove(id) }
+    fun forgetClosed(id: Int) {
+        synchronized(closedWindowsLock) {
+            if (closedWindows.remove(id) != null) publishClosedWindowsLocked()
+        }
+    }
+
+    private fun publishClosedWindowsLocked() {
+        _closedMinimizedWindows.value = closedWindows.values.sortedBy { it.id }
+    }
 
     val isReady: Boolean get() = runCatching { access.isReady }.getOrDefault(false)
 
@@ -1143,7 +1166,10 @@ class FreeformManager(private val accessProvider: () -> ElevatedAccess) {
             }
         }
         val id = closedIdSeq.getAndIncrement()
-        closedWindows[id] = ClosedWindow(id, packageName, bounds)
+        synchronized(closedWindowsLock) {
+            closedWindows[id] = ClosedWindow(id, packageName, bounds)
+            publishClosedWindowsLocked()
+        }
         close(taskId)
     }
 
@@ -1152,7 +1178,11 @@ class FreeformManager(private val accessProvider: () -> ElevatedAccess) {
      *  launcher entry. Removes the entry whether or not the launch succeeds (a
      *  failed relaunch shouldn't leave a ghost row in the menu). */
     fun restoreClosed(id: Int, displayId: Int, displayW: Int = 0, displayH: Int = 0): Boolean {
-        val e = closedWindows.remove(id) ?: return false
+        val e = synchronized(closedWindowsLock) {
+            val removed = closedWindows.remove(id)
+            if (removed != null) publishClosedWindowsLocked()
+            removed
+        } ?: return false
         val component = runCatching {
             PortalPadApp.instance.packageManager
                 .getLaunchIntentForPackage(e.packageName)?.component?.flattenToShortString()

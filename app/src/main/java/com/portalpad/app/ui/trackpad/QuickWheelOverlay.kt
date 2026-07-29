@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -109,11 +108,9 @@ fun QuickWheelOverlay(
     onQrScan: () -> Unit,
     permissionIssues: List<PermissionIssue> = emptyList(),
     qrFeed: (@Composable () -> Unit)? = null,
-    // Nav-bar bottom inset measured in the ACTIVITY's window (which always
-    // receives insets), used as a floor below: this wheel lives in a Dialog
-    // whose window sometimes doesn't dispatch insets, so navigationBarsPadding
-    // read 0 and the bottom chips clipped under the nav bar (field + the
-    // DIAG-INSET note below). max(dialog inset, this) is deterministic.
+    // Nav-bar bottom inset measured in the Activity window and used as a floor.
+    // Fullscreen windows can report 0 even while the bar is visible, which put
+    // the bottom chips under navigation controls in the field.
     fallbackBottomInset: androidx.compose.ui.unit.Dp = 0.dp,
     onDismiss: () -> Unit,
 ) {
@@ -124,7 +121,7 @@ fun QuickWheelOverlay(
     val centerSize = 112.dp
     // Clamped for compact phones: a fixed 300dp wheel (and the side buttons'
     // screen-relative offsets) misbehaved below ~330dp-wide screens.
-    val screenWDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
+    val screenWDp = com.portalpad.app.PinnedDensityActivity.TARGET_WIDTH_DP.dp
     val wheelSize = if (screenWDp - 40.dp < 300.dp) screenWDp - 40.dp else 300.dp
 
     // Soft violet-tinted radial depth for the backdrop, and a livelier violet
@@ -136,26 +133,19 @@ fun QuickWheelOverlay(
         listOf(Color(0xFFA96BFF), Color(0xFF7A45C8), Color(0xFF5A32A0)),
     )
 
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
-            // Content fills the screen (to bottom-anchor the wheel), so the
-            // platform "outside tap" can't fire — we catch scrim taps manually.
-            dismissOnClickOutside = false,
-        ),
-    ) {
-        // DIAG-INSET: the wheel is hosted in a Dialog (its own window); the
-        // bottom buttons clip because navigationBarsPadding() is reading short
-        // here. Log the resolved nav-bar bottom inset — if it's 0 while the nav
-        // bar is clearly present, the Dialog window isn't dispatching insets and
-        // the fix is a real fallback pad rather than relying on the inset.
+    // Stay inside TrackpadActivity's already full-display window. A Compose
+    // Dialog is size-limited to Android's app frame on some devices (live Pixel:
+    // 1291x2576 inside a 1344x2992 display), so its scrim cannot paint the
+    // excluded bottom strip regardless of the navigation-bar color.
+    androidx.activity.compose.BackHandler(onBack = onDismiss)
+    com.portalpad.app.ui.common.TransparentWheelNavigationBar()
+
+        // Keep interactive chips above Android navigation while the scrim itself
+        // occupies the full Activity canvas behind that region.
         val diagDensity = androidx.compose.ui.platform.LocalDensity.current
         val navBottomPx = WindowInsets.navigationBars.getBottom(diagDensity)
-        // The larger of the Dialog-resolved inset and the activity-measured
-        // fallback: when the Dialog dispatches correctly nothing changes; when
-        // it reads 0 (the clipping case) the fallback fills in.
+        // The larger of the locally resolved inset and activity-measured
+        // fallback; a missing fullscreen inset is filled deterministically.
         val dialogNavDp = with(diagDensity) { navBottomPx.toDp() }
         // THIRD source, and the only one that survives a fullscreen window:
         // ask the WindowManager for the nav bar's height ignoring visibility.
@@ -189,16 +179,11 @@ fun QuickWheelOverlay(
                     },
             )
         }
-        // Size to the REAL display, not the dialog window: a Dialog's window is
-        // sized from the DISPLAY configuration while this content renders at the
-        // activity's pinned density, so fillMaxSize() overflows whenever the
-        // user's Display-size setting puts the device dp width above our pinned
-        // 411dp. See rememberRealScreenSizeDp. (Pixel 8 Pro: wheel pushed ~140px
-        // right with its lower half off-screen; unaffected devices are byte-wise
-        // identical because the computed size equals the window there.)
-        val realScreen = geometry.screen
+        // The Activity is already pinned to PortalPad's phone density, so filling
+        // its root constraints reaches the physical canvas without the Dialog
+        // density mismatch that previously displaced this wheel.
         Box(
-            (if (realScreen != null) Modifier.size(realScreen) else Modifier.fillMaxSize())
+            Modifier.fillMaxSize()
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.7f))
                 .padding(bottom = bottomInset)
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
@@ -315,8 +300,7 @@ fun QuickWheelOverlay(
                 // narrower than the canvas — so the same bug parked its buttons
                 // ~25dp too far INWARD, which merely looked roomy. With the real
                 // width both land at the intended ~14dp edge gap.
-                val canvasW = realScreen?.width
-                    ?: androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
+                val canvasW = com.portalpad.app.PinnedDensityActivity.TARGET_WIDTH_DP.dp
                 val sideX = (canvasW / 2 - 164.dp).coerceAtLeast(8.dp)
                 run {
                     // Equal-diagonal-gap point from the user's mock: below
@@ -506,7 +490,6 @@ fun QuickWheelOverlay(
             }
             }
         }
-    }
 }
 
 @Composable

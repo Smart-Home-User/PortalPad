@@ -45,6 +45,7 @@ class VirtualDisplayMirror(
     private val display: Display,
     private val onSurfaceReady: (Surface) -> Unit,
     private val onSurfaceGone: () -> Unit,
+    private val onOverlayAttached: (Int) -> Unit = {},
 ) {
 
     /**
@@ -395,6 +396,7 @@ class VirtualDisplayMirror(
             attached = true
             attachRetries = 0
             hud = PerformanceHud(host, display).also { it.start() }
+            onOverlayAttached(oh.windowType)
             Log.d(
                 TAG,
                 "VD mirror overlay added on display ${display.displayId} " +

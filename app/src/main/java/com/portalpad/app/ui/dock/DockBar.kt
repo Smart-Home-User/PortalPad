@@ -199,7 +199,10 @@ fun DockBar(
     // modal is open — the menu/folder/rename use fillMaxSize and need room.
     val modalOpen = editingItem != null || openFolderStack.isNotEmpty() || reorderMode ||
         removeMode || openMenuExpanded || minMenuExpanded
-    androidx.compose.runtime.LaunchedEffect(modalOpen) { onModalOpen(modalOpen) }
+    androidx.compose.runtime.LaunchedEffect(modalOpen) {
+        com.portalpad.app.PortalPadApp.instance.injector.dockModalOpen = modalOpen
+        onModalOpen(modalOpen)
+    }
     // Folder Window Customization preview: while active, open a folder on the
     // external display so its live style is visible. Prefer the user's first real
     // top-level folder; if they have NONE, fall back to a temporary in-memory
@@ -370,6 +373,10 @@ fun DockBar(
     // DockOverlay.dismiss().)
     LaunchedEffect(visible) {
         if (!visible) {
+            // Pixel's wallpaper-click guard uses this measured band to give
+            // visible dock controls priority. Do not leave stale bounds behind
+            // while the dock is auto-hidden; layout republishes them on reveal.
+            app.setDockBandBounds(null)
             com.portalpad.app.service.PortalPadForegroundService.dismissQuickSettingsPanel()
         }
     }
@@ -658,7 +665,11 @@ fun DockBar(
         }
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { app.injector.cursorOverDock = false }
+        onDispose {
+            app.injector.cursorOverDock = false
+            app.injector.dockModalOpen = false
+            app.setDockBandBounds(null)
+        }
     }
     // DPI-INDEPENDENT SIZING.
     // The dock renders inside a ComposeView on the external display, whose

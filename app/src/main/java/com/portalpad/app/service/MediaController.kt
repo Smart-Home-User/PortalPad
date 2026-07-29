@@ -174,6 +174,17 @@ class MediaController(private val context: Context) {
         (audioManager.getStreamVolume(stream) * 100) / max
     }.getOrDefault(0)
 
+    /**
+     * Map a displayed percentage to Android's real discrete music-volume step.
+     * Gesture haptics use this to tick only when the OS level would actually
+     * change, rather than buzzing for every intermediate 5% visual increment.
+     */
+    fun volumeStepForPercent(pct: Int): Int = runCatching {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            .coerceAtLeast(1)
+        (pct.coerceIn(0, 100) * max + 50) / 100
+    }.getOrDefault(pct.coerceIn(0, 100))
+
     /** Current muted state — for UI to reflect the toggle accurately. */
     fun isMuted(): Boolean {
         val stream = AudioManager.STREAM_MUSIC

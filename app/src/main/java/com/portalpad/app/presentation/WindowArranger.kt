@@ -15,7 +15,8 @@ import kotlinx.coroutines.withContext
 /**
  * Shared "arrange windows evenly" used by BOTH the external-display top bar and
  * the trackpad's arrange button, so there is a single tested copy. Tiles every
- * open non-launcher freeform window into equal-width columns across the display.
+ * visible non-launcher freeform window into equal-width columns across the
+ * display; minimized windows remain minimized.
  *
  * Display resolution tries [primaryDisplayId] first (the top bar passes its
  * overlay display; the trackpad passes the injector display), then the injector
@@ -34,7 +35,6 @@ object WindowArranger {
         // Tiling evenly means no window is maximized any more — drop all maximize
         // intent so a previously-maximized window doesn't snap back to near-full on
         // the next resolution switch.
-        freeform.clearAllMaximized()
         val injectorDisplayId = app.injector.displayId
         scope.launch {
             val windows = withContext(Dispatchers.IO) {
@@ -55,12 +55,16 @@ object WindowArranger {
                     // Try the requested display + the injector's display first.
                     val ids = listOf(primaryDisplayId, injectorDisplayId).distinct()
                     for (id in ids) {
-                        for (t in freeform.listTasks(id)) if (!isLauncher(t)) seen[t.taskId] = t
+                        for (t in freeform.listTasks(id)) {
+                            if (t.visible && !isLauncher(t)) seen[t.taskId] = t
+                        }
                     }
                     // Fallback: per-display lookups didn't find ≥2 windows (VD vs
                     // task display-id mismatch) — enumerate ALL displays.
                     if (seen.size < 2) {
-                        for (t in freeform.listTasks(-1)) if (!isLauncher(t)) seen[t.taskId] = t
+                        for (t in freeform.listTasks(-1)) {
+                            if (t.visible && !isLauncher(t)) seen[t.taskId] = t
+                        }
                     }
                     Log.d(TAG, "arrangeEvenly: enumerated ${seen.size} candidate windows")
                     // Order left-to-right by current left edge (nulls last).
@@ -89,6 +93,9 @@ object WindowArranger {
                 }
                 return@launch
             }
+            // An unavailable Arrange press must not silently discard maximize
+            // state. Clear it only after confirming two visible windows exist.
+            freeform.clearAllMaximized()
             // Live display metrics (fresh read beats the cached width).
             var liveW = 0
             var liveH = 0

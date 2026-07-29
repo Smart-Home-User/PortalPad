@@ -34,8 +34,46 @@ import kotlinx.coroutines.launch
  */
 abstract class PinnedDensityActivity : ComponentActivity() {
 
+    /** System-side values captured before [pinDensity] replaces the activity
+     * configuration. TrackpadActivity handles density/screen changes in place,
+     * so use these to recognize a real Android Display-size / Font-size change
+     * and recreate once, allowing attachBaseContext to install the pin again. */
+    private var sourceDensityDpi: Int = 0
+    private var sourceFontScale: Float = 1.0f
+    private var densityRefreshQueued: Boolean = false
+
     override fun attachBaseContext(newBase: Context) {
+        sourceDensityDpi = newBase.resources.configuration.densityDpi
+        sourceFontScale = newBase.resources.configuration.fontScale
         super.attachBaseContext(pinDensity(newBase))
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        // The application context remains on Android's live configuration while
+        // this activity's base context is deliberately pinned. Some ROMs merge
+        // the activity override into newConfig, so do not compare against it.
+        val systemConfig = applicationContext.resources.configuration
+        val liveDensity = systemConfig.densityDpi
+        val liveFontScale = systemConfig.fontScale
+        val densityChanged = liveDensity > 0 && liveDensity != sourceDensityDpi
+        val fontScaleChanged =
+            kotlin.math.abs(liveFontScale - sourceFontScale) > 0.001f
+
+        sourceDensityDpi = liveDensity
+        sourceFontScale = liveFontScale
+        if ((densityChanged || fontScaleChanged) && !densityRefreshQueued) {
+            densityRefreshQueued = true
+            Log.i(
+                "PortalPadDensity",
+                "${javaClass.simpleName}: Android display/font scale changed; " +
+                    "recreating the phone UI with its 411dp pin",
+            )
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) recreate()
+            }
+        }
     }
 
     /**

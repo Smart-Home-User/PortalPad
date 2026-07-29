@@ -573,6 +573,15 @@ class PortalPadApp : Application() {
     fun setServiceRunning(running: Boolean) { _serviceRunning.value = running }
 
     /**
+     * Mirror of AUTO_DESKTOP_ON_CONNECT (Start page > Google Pixel section).
+     * Read on the accessibility event path, which cannot suspend to query
+     * DataStore - same reason as injector.portalPadKbOnDisplayEnabled below.
+     * DEFAULT TRUE so behaviour is unchanged for anyone who never opens the
+     * setting; the toggle only ever takes the auto-answer AWAY.
+     */
+    @Volatile var autoDesktopOnConnectEnabled: Boolean = true
+
+    /**
      * Transient "hide the bubble until the user opens the app again" toggle.
      * Set by the bubble's long-press menu when the user picks "Hide". Reset to
      * false the next time any activity becomes started.
@@ -582,6 +591,45 @@ class PortalPadApp : Application() {
 
     fun setBubbleSuppressedThisSession(suppressed: Boolean) {
         _bubbleSuppressedThisSession.value = suppressed
+    }
+
+    /**
+     * elapsedRealtime of the user's last DELIBERATE exit from PortalPad (back
+     * out, Home, recents); 0 while they are with us.
+     *
+     * Exists to stop the MainActivity reassert from fighting the user. That
+     * reassert is there for the Disable case, where tearing down the VD makes
+     * the system migrate whatever was on it (usually Chrome) on top of us - the
+     * user did not go anywhere, so pulling PortalPad back is right. It is WRONG
+     * when the user deliberately walked away, and SH hit exactly that: pressing
+     * back during a session teardown produced seven "Duplicate finish request"
+     * lines in 60ms (the back presses landing on an already-finishing
+     * MainActivity) while PortalPad relaunched it from uid 10312 underneath
+     * them. Field log 2026-07-26 13:30:03-13:30:07.
+     *
+     * DELIBERATE means isFinishing (back) or onUserLeaveHint (Home/recents) -
+     * the two signals Android gives for user-driven departure. Being COVERED by
+     * another app raises neither, so the Disable path is untouched.
+     */
+    @Volatile var userLeftAt: Long = 0L
+        private set
+
+    /**
+     * True while the Start page (MainActivity) is resumed on the phone.
+     *
+     * Co-gate for answering the connected-display sheet. The sheet is normally
+     * only answered while the foreground SERVICE runs, deliberately, so
+     * PortalPad does not touch system dialogs when it is not in use. But a user
+     * sitting on the Start page and plugging a display in IS using PortalPad -
+     * and leaving that sheet unanswered means no separate display is registered.
+     * Read on the accessibility event path, hence @Volatile rather than a flow.
+     */
+    @Volatile var startPageForeground: Boolean = false
+        private set
+
+    fun noteUserLeftDeliberately(reason: String) {
+        userLeftAt = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.d("PortalPadApp", "USER-LEFT ($reason) — reasserts suppressed until return")
     }
 
     internal val appScope = CoroutineScope(SupervisorJob())
@@ -596,9 +644,19 @@ class PortalPadApp : Application() {
      * migration has settled.
      */
     fun appScopeReassertMainActivity(delays: List<Long>) {
+        val scheduledAt = android.os.SystemClock.elapsedRealtime()
         appScope.launch {
             for (d in delays) {
                 kotlinx.coroutines.delay(d)
+                // Do not drag the user back somewhere they chose to leave.
+                // Checked per iteration: the exit can land between reasserts.
+                if (userLeftAt != 0L && userLeftAt >= scheduledAt) {
+                    android.util.Log.d(
+                        "PortalPadApp",
+                        "REASSERT skipped — user left deliberately after it was scheduled",
+                    )
+                    return@launch
+                }
                 runCatching {
                     startActivity(
                         android.content.Intent(this@PortalPadApp, MainActivity::class.java).addFlags(
@@ -685,6 +743,17 @@ class PortalPadApp : Application() {
                 // with-text-box modes suppress while the trackpad is foreground).
                 refreshSoftKeyboardSuppression()
             }
+        }
+
+        // Mirror the auto-Desktop opt-in the same way, for the same reason:
+        // the connected-display sheet is answered from an accessibility
+        // event, which cannot suspend.
+        appScope.launch {
+            prefs.bool(
+                com.portalpad.app.data.PreferencesRepository.Keys.AUTO_DESKTOP_ON_CONNECT,
+                // Must match the SettingsScreen toggle default.
+                default = true,
+            ).collectLatest { autoDesktopOnConnectEnabled = it }
         }
 
         // Mirror the on-display keyboard pref the same way. Read on the
@@ -780,12 +849,25 @@ class PortalPadApp : Application() {
             if (isOnPhoneDisplay(activity)) {
                 startedOnPhone.add(activity)
                 _appInForeground.value = true
+                // They came back on their own - reasserts are welcome again.
+                userLeftAt = 0L
                 // User came back to the app on the phone — clear the transient hide flag.
                 _bubbleSuppressedThisSession.value = false
             }
         }
-        override fun onActivityResumed(activity: Activity) {}
-        override fun onActivityPaused(activity: Activity) {}
+        override fun onActivityResumed(activity: Activity) {
+            if (activity is MainActivity && isOnPhoneDisplay(activity)) {
+                startPageForeground = true
+            }
+        }
+        override fun onActivityPaused(activity: Activity) {
+            if (activity is MainActivity) startPageForeground = false
+            // isFinishing here means BACK (or an explicit finish), i.e. the user
+            // chose to leave. Being covered by another app does not set it.
+            if (activity.isFinishing && isOnPhoneDisplay(activity)) {
+                noteUserLeftDeliberately("back/finish ${activity.javaClass.simpleName}")
+            }
+        }
         override fun onActivityStopped(activity: Activity) {
             startedOnPhone.remove(activity)
             _appInForeground.value = startedOnPhone.isNotEmpty()

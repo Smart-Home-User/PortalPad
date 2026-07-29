@@ -88,7 +88,10 @@ fun QrScannerOverlay(
         }
     }
 
-    val screenW = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
+    // This feed lives inside the phone's Quick Wheel dialog. Keep its width on
+    // PortalPad's stable canvas instead of Android's mutable Display-size/DPI
+    // configuration, just like the wheel surrounding it.
+    val screenW = com.portalpad.app.PinnedDensityActivity.TARGET_WIDTH_DP.dp
     val feedW = if (screenW - 48.dp < 300.dp) screenW - 48.dp else 300.dp
     val hairline = Color(0x73E5D8FF)
 

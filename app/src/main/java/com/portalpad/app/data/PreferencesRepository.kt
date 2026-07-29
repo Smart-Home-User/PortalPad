@@ -251,6 +251,14 @@ class PreferencesRepository(private val context: Context) {
         // Distinct from the pointing-mode InputMode enum. Persisted so Reader
         // (and Scroll/Gesture) survive disconnect / relay round-trip / recreate.
         val REMOTE_INPUT_MODE = intPreferencesKey("remote_input_mode")
+        // One-finger preset inside Remote > Gesture. See RemoteGesturePreset;
+        // kept separate from REMOTE_INPUT_MODE so leaving/re-entering Gesture
+        // returns to the same muscle-memory position.
+        val REMOTE_GESTURE_PRESET = intPreferencesKey("remote_gesture_preset")
+        // Phone-side placement of the Remote > Gesture preset rail.
+        // false = right (default), true = left.
+        val REMOTE_GESTURE_RAIL_LEFT =
+            booleanPreferencesKey("remote_gesture_rail_left")
         val SCROLL_SPEED = androidx.datastore.preferences.core.floatPreferencesKey("scroll_speed")
         val INVERT_SCROLL = booleanPreferencesKey("invert_scroll")
         // Velocity-based pointer acceleration strength. 1.0 = tuned default,
@@ -365,6 +373,14 @@ class PreferencesRepository(private val context: Context) {
          *  Samsung DeX OFF (if it's currently on) so DeX and our VirtualDisplay
          *  don't fight over the external display. Default true. */
         val STOP_DEX_ON_START = booleanPreferencesKey("stop_dex_on_start")
+        /** Stock Android (Pixel). When true, PortalPad answers the system's
+         *  "Connect to external display" sheet by choosing Desktop, so the
+         *  display comes up as a separate screen instead of a mirror.
+         *  Default true. Mirrored to PortalPadApp.autoDesktopOnConnectEnabled
+         *  because the reader is the accessibility event thread, which cannot
+         *  suspend to query DataStore. Never touches the sheet's "Don't ask me
+         *  again" checkbox - that is a one-way door. */
+        val AUTO_DESKTOP_ON_CONNECT = booleanPreferencesKey("auto_desktop_on_connect")
         val SYSTEM_DECORATIONS = booleanPreferencesKey("system_deco")
         val ALLOW_LOCKSCREEN = booleanPreferencesKey("allow_lock")
         val MULTI_WINDOW = booleanPreferencesKey("multi_window")
@@ -803,6 +819,10 @@ class PreferencesRepository(private val context: Context) {
     val panelSystemMirror: Flow<Boolean> = context.dataStore.data.map { it[Keys.PANEL_SYSTEM_MIRROR] ?: false }
     val readerFlipMethod: Flow<Int> = context.dataStore.data.map { it[Keys.READER_FLIP_METHOD] ?: 1 }
     val remoteInputMode: Flow<Int> = context.dataStore.data.map { it[Keys.REMOTE_INPUT_MODE] ?: 0 }
+    val remoteGesturePreset: Flow<Int> =
+        context.dataStore.data.map { it[Keys.REMOTE_GESTURE_PRESET] ?: 0 }
+    val remoteGestureRailLeft: Flow<Boolean> =
+        context.dataStore.data.map { it[Keys.REMOTE_GESTURE_RAIL_LEFT] ?: false }
     // Global haptic strength (ms). Default 25 = Medium. 0 = Off.
     val vibrationMs: Flow<Int> = context.dataStore.data.map { it[Keys.VIBRATION_MS] ?: 25 }
     fun bool(key: Preferences.Key<Boolean>, default: Boolean = false): Flow<Boolean> =
@@ -1006,6 +1026,10 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setPanelSystemMirror(value: Boolean) = context.dataStore.edit { it[Keys.PANEL_SYSTEM_MIRROR] = value }
     suspend fun setReaderFlipMethod(value: Int) = context.dataStore.edit { it[Keys.READER_FLIP_METHOD] = value }
     suspend fun setRemoteInputMode(value: Int) = context.dataStore.edit { it[Keys.REMOTE_INPUT_MODE] = value }
+    suspend fun setRemoteGesturePreset(value: Int) =
+        context.dataStore.edit { it[Keys.REMOTE_GESTURE_PRESET] = value }
+    suspend fun setRemoteGestureRailLeft(value: Boolean) =
+        context.dataStore.edit { it[Keys.REMOTE_GESTURE_RAIL_LEFT] = value }
     suspend fun setVibrationMs(value: Int) = context.dataStore.edit { it[Keys.VIBRATION_MS] = value }
     suspend fun setBool(key: Preferences.Key<Boolean>, value: Boolean) =
         context.dataStore.edit { it[key] = value }

@@ -1,7 +1,6 @@
 package com.portalpad.app
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,7 +60,7 @@ import com.portalpad.app.ui.theme.AbSurfaceElevated
  * The activity is pinned to display 0 by its launcher (the picker's search
  * row) for the same reason SearchActivity is.
  */
-class WidgetSearchActivity : ComponentActivity() {
+class WidgetSearchActivity : PinnedDensityActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

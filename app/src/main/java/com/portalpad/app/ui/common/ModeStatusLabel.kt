@@ -93,10 +93,21 @@ fun ModeStatusLabel(
     val modeColor = if (fullFeatures) AbOnSurface else Color(0xFFE6B800)
     // Discoverability hint shown only in the (tappable) warning state. None routes to
     // Start > Setup; Shizuku/Root run their in-place fix (popup / root grant).
-    val warnSuffix = if (accessMode == AccessMode.NONE) "· Tap to set up" else "· Tap to fix"
-
+    // SHIZUKU CHOSEN BUT NOT INSTALLED is called out separately: "Tap to fix"
+    // opened [ShizukuControlDialog], whose every control needs an app that is
+    // not there. Label and action both become "install" instead.
+    // This surface is the trackpad / air-mouse / remote strip, so the change is
+    // visible on the external display too - deliberately, since it is the same
+    // fact wherever it is shown.
     var showShizukuDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val shizukuMissing = accessMode == AccessMode.SHIZUKU &&
+        !remember(accessMode, shizukuStatus) { isShizukuInstalled(context) }
+    val warnSuffix = when {
+        accessMode == AccessMode.NONE -> "· Tap to set up"
+        shizukuMissing -> "· Install Shizuku"
+        else -> "· Tap to fix"
+    }
     val scope = rememberCoroutineScope()
     // Warning-state action, by mode:
     //   Shizuku → open the in-app Shizuku control popup.
@@ -105,7 +116,8 @@ fun ModeStatusLabel(
     //   None    → open the main app's Start > Setup page (guided privilege setup).
     val onModeWarning: () -> Unit = {
         when (accessMode) {
-            AccessMode.SHIZUKU -> showShizukuDialog = true
+            AccessMode.SHIZUKU ->
+                if (shizukuMissing) openShizukuOrInstall(context) else showShizukuDialog = true
             AccessMode.ROOT -> {
                 scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     app.root.refresh()
@@ -213,17 +225,12 @@ internal fun ShizukuControlDialog(onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
         dismissButton = {
-            TextButton(onClick = {
-                val pm = context.packageManager
-                val launch = pm.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                if (launch != null) {
-                    runCatching {
-                        context.startActivity(
-                            launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }
-            }) { Text("Open Shizuku") }
+            // Was the SECOND copy of the dead tap: no else branch, so this did
+            // nothing at all when Shizuku was missing. Build 44 fixed only the
+            // SettingsScreen copy; this is why the logic is shared now.
+            TextButton(onClick = { openShizukuOrInstall(context) }) {
+                Text(if (isShizukuInstalled(context)) "Open Shizuku" else "Install Shizuku")
+            }
         },
         title = { Text("Shizuku control") },
         text = {

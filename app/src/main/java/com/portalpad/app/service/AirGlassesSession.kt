@@ -70,6 +70,15 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
     @Volatile var mirrorBound: Boolean = false
         private set
 
+    /**
+     * True only when the live VD was created with, and verified to retain, an
+     * independent ALWAYS_UNLOCKED display group. The foreground service uses
+     * this capability result—not a manufacturer name—to attach the matching
+     * display-local keep-awake host.
+     */
+    @Volatile var independentUnlockedGroupActive: Boolean = false
+        private set
+
     val isActive: Boolean get() = virtualDisplayId >= 0
 
     /**
@@ -341,43 +350,109 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         // blamed for dismissing Chrome's address-bar popup and removed; the
         // the reference implementation capture shows OWN_FOCUS set WITH its Chrome popup working, so
         // that was a misattribution — keeping the full set here.
-        // PIXEL/AOSP POWER-GROUP GATE (2026-07-25): on stock Android the VD's
-        // OWN power group is put to sleep by PowerManager after the screen
-        // timeout — injected events never count as user activity there, so the
-        // glasses went black mid-use (pp3-logcat: "PowerGroup: Sleeping power
-        // group (groupId=1, reason=timeout)" + SleepToken Display-off on the
-        // VD). One UI never enforces that timeout, so Samsung keeps the
-        // reference set bit-for-bit (screen-off survival depends on the
-        // own-group trio). Non-Samsung drops exactly that trio so the VD lives
-        // in the DEFAULT power group and inherits the phone's wakefulness.
+        // AOSP POWER-GROUP NEGOTIATION (updated 2026-07-27): stock Android puts a
+        // default-group secondary display behind keyguard when the phone locks.
+        // Activity showWhenLocked cannot solve that for a desktop because AOSP
+        // only evaluates the TOP activity, which is the user's third-party app.
+        //
+        // When ALLOW_LOCKSCREEN is on, every device now gets a capability probe:
+        // request the same ALWAYS_UNLOCKED own-group trio proven on Samsung and
+        // Pixel, then inspect the CREATED Display flags. If Android rejects the
+        // request or strips either required output flag, release that candidate
+        // and retry the established default-group configuration. The result is
+        // cached per firmware fingerprint: an OTA automatically gets reprobed.
+        //
+        // A verified own group gets a display-local FLAG_KEEP_SCREEN_ON overlay
+        // from PortalPadForegroundService, preventing the ~10-15s AOSP power-
+        // group timeout without keeping the phone panel awake.
         // ALWAYS_UNLOCKED must go with the group bits — it's invalid (throws)
         // without OWN_DISPLAY_GROUP/DEVICE_DISPLAY_GROUP. OWN_FOCUS is kept on
         // both paths: it's group-independent and focus separation is
         // load-bearing.
-        val samsungOwnGroupBits = VD_FLAG_OWN_DISPLAY_GROUP or
+        val ownGroupBits = VD_FLAG_OWN_DISPLAY_GROUP or
             VD_FLAG_ALWAYS_UNLOCKED or
             VD_FLAG_DEVICE_DISPLAY_GROUP
         val isSamsungDevice =
             android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true)
-        val flags = VD_FLAG_PUBLIC or
+        val isPixelDevice =
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice()
+        val allowLockscreen = runCatching {
+            kotlinx.coroutines.runBlocking {
+                com.portalpad.app.PortalPadApp.instance.prefs.bool(
+                    com.portalpad.app.data.PreferencesRepository.Keys.ALLOW_LOCKSCREEN,
+                    true,
+                ).first()
+            }
+        }.getOrDefault(true)
+        val baseFlags = VD_FLAG_PUBLIC or
             VD_FLAG_PRESENTATION or
             VD_FLAG_OWN_CONTENT_ONLY or
             VD_FLAG_SCALING_DISABLED or
             VD_FLAG_ROTATES_WITH_CONTENT or
             VD_FLAG_TRUSTED or
-            VD_FLAG_OWN_FOCUS or
-            // Samsung total = 0xDD4B = 56651, matches the reference implementation
-            (if (isSamsungDevice) samsungOwnGroupBits else 0)
+            VD_FLAG_OWN_FOCUS
+        val preferredFlags = baseFlags or ownGroupBits
+        val knownGoodProfile = isSamsungDevice || isPixelDevice
+        // Preserve Samsung's established screen-off-survival behavior even if
+        // the phone-control lock-screen preference is off. Other devices use
+        // the stronger display only when the user explicitly permits it.
+        val wantsUnlockedGroup = isSamsungDevice || allowLockscreen
+        val cachedCapability = readUnlockedGroupCapability()
+        val tryPreferred = wantsUnlockedGroup &&
+            (knownGoodProfile || cachedCapability != CAPABILITY_UNSUPPORTED)
+        Log.d(
+            TAG,
+            "VD group policy: samsung=$isSamsungDevice pixel=$isPixelDevice " +
+                "allowLockscreen=$allowLockscreen cached=$cachedCapability " +
+                "tryPreferred=$tryPreferred",
+        )
 
-        // Prefer an app-owned TRUSTED VD (survives Shizuku stopping). Falls back
-        // to the shell-owned VD automatically when app-owned isn't available —
-        // i.e. on root (Shizuku-wrapper unusable) or if the wrapper create fails
-        // on some device/Android version. Root's shell path is already robust
-        // (its libsu daemon isn't toggled mid-session like Shizuku).
-        var vdId = createAppOwnedVd(w, h, dpi, placeholder, flags)
+        var selectedFlags = baseFlags
+        var vdId = -1
+        var preferredRejected = false
+        independentUnlockedGroupActive = false
+
+        if (tryPreferred) {
+            val candidateId = createVdCandidate(b, w, h, dpi, placeholder, preferredFlags)
+            if (candidateId >= 0) {
+                val verification = verifyUnlockedGroup(candidateId)
+                val accept = verification == UnlockVerification.CONFIRMED ||
+                    (knownGoodProfile && verification == UnlockVerification.UNKNOWN)
+                if (accept) {
+                    vdId = candidateId
+                    selectedFlags = preferredFlags
+                    independentUnlockedGroupActive = true
+                    writeUnlockedGroupCapability(CAPABILITY_SUPPORTED)
+                    Log.i(
+                        TAG,
+                        "VD-CAPABILITY accepted independent unlocked group " +
+                            "display=$candidateId verification=$verification",
+                    )
+                } else {
+                    Log.w(
+                        TAG,
+                        "VD-CAPABILITY rejected preferred candidate display=$candidateId " +
+                            "verification=$verification; retrying baseline",
+                    )
+                    releaseVdCandidate(b, candidateId)
+                    preferredRejected = verification == UnlockVerification.MISSING
+                }
+            } else {
+                Log.w(TAG, "VD-CAPABILITY preferred creation failed; retrying baseline")
+                preferredRejected = true
+            }
+        }
+
         if (vdId < 0) {
-            Log.d(TAG, "app-owned VD unavailable — using shell-owned path")
-            vdId = b.createVirtualDisplay("PortalPad Session", w, h, dpi, flags, placeholder)
+            vdId = createVdCandidate(b, w, h, dpi, placeholder, baseFlags)
+            selectedFlags = baseFlags
+            independentUnlockedGroupActive = false
+            // Cache only after the established baseline succeeds. That
+            // distinguishes a flags/permission incompatibility from a general
+            // transient failure where neither configuration could be created.
+            if (vdId >= 0 && preferredRejected && !knownGoodProfile) {
+                writeUnlockedGroupCapability(CAPABILITY_UNSUPPORTED)
+            }
         }
         com.portalpad.app.PortalPadApp.instance.setSessionAppOwned(appVd != null)
         if (vdId < 0) {
@@ -391,7 +466,12 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         lastWidth = w; lastHeight = h; lastDpi = dpi
         mirrorBound = false
 
-        Log.d(TAG, "AirGlassesSession started: vdId=$vdId glasses=$glassesId ${w}x$h flags=0x${flags.toString(16)}")
+        Log.d(
+            TAG,
+            "AirGlassesSession started: vdId=$vdId glasses=$glassesId ${w}x$h " +
+                "flags=0x${selectedFlags.toString(16)} " +
+                "independentUnlocked=$independentUnlockedGroupActive",
+        )
         grantOverlayExemptionPermissions()
         pinPhysicalDisplayMode(glassesId)
         // Passive go/no-go for an AirBeam-style overlay-free system mirror.
@@ -469,6 +549,7 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         physicalGlassesId = -1
         lastWidth = 0; lastHeight = 0; lastDpi = 0
         mirrorBound = false
+        independentUnlockedGroupActive = false
         releaseResources()
         com.portalpad.app.PortalPadApp.instance.setSessionAppOwned(false)
         Log.d(TAG, "AirGlassesSession stopped")
@@ -504,6 +585,124 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         appVd = helper
         return id
     }
+
+    /**
+     * Try the app-owned VD first, then the established privileged helper path.
+     * The caller may invoke this twice—preferred flags then baseline—so each
+     * attempt owns exactly one releasable candidate.
+     */
+    private fun createVdCandidate(
+        backend: BoundShellBackend,
+        w: Int,
+        h: Int,
+        dpi: Int,
+        placeholder: Surface,
+        flags: Int,
+    ): Int {
+        var id = createAppOwnedVd(w, h, dpi, placeholder, flags)
+        if (id < 0) {
+            Log.d(
+                TAG,
+                "app-owned VD unavailable for flags=0x${flags.toString(16)}; " +
+                    "using shell-owned path",
+            )
+            id = backend.createVirtualDisplay(
+                "PortalPad Session",
+                w,
+                h,
+                dpi,
+                flags,
+                placeholder,
+            )
+        }
+        return id
+    }
+
+    /** Release a not-yet-adopted capability-probe display without disturbing
+     *  the placeholder surface needed by the baseline retry. */
+    private fun releaseVdCandidate(backend: BoundShellBackend, displayId: Int) {
+        if (appVd != null) {
+            runCatching { appVd?.release() }
+            appVd = null
+        } else {
+            runCatching { backend.releaseVirtualDisplay(displayId) }
+        }
+    }
+
+    /**
+     * Verify Android's RESULT, not just the requested VirtualDisplayConfig.
+     * DisplayManagerService may remove incompatible flags without failing the
+     * create call. Display output flags use different bit positions from the
+     * VirtualDisplay request flags, so resolve their hidden constants by name
+     * and retain stable AOSP fallbacks for ROMs that hide those fields.
+     */
+    private fun verifyUnlockedGroup(displayId: Int): UnlockVerification {
+        val dm = com.portalpad.app.PortalPadApp.instance
+            .getSystemService(android.hardware.display.DisplayManager::class.java)
+            ?: return UnlockVerification.UNKNOWN
+        var display: android.view.Display? = null
+        for (attempt in 0 until 8) {
+            display = runCatching { dm.getDisplay(displayId) }.getOrNull()
+            if (display != null) break
+            android.os.SystemClock.sleep(25L)
+        }
+        val d = display ?: return UnlockVerification.UNKNOWN
+        val ownGroupFlag = displayFlag("FLAG_OWN_DISPLAY_GROUP", 1 shl 8)
+        val alwaysUnlockedFlag = displayFlag("FLAG_ALWAYS_UNLOCKED", 1 shl 9)
+        val actual = runCatching { d.flags }.getOrElse {
+            Log.w(TAG, "VD-CAPABILITY could not read Display.flags", it)
+            return UnlockVerification.UNKNOWN
+        }
+        val hasOwnGroup = actual and ownGroupFlag != 0
+        val hasAlwaysUnlocked = actual and alwaysUnlockedFlag != 0
+        Log.i(
+            TAG,
+            "VD-CAPABILITY display=$displayId outputFlags=0x${actual.toString(16)} " +
+                "ownGroup=$hasOwnGroup alwaysUnlocked=$hasAlwaysUnlocked",
+        )
+        return if (hasOwnGroup && hasAlwaysUnlocked) {
+            UnlockVerification.CONFIRMED
+        } else {
+            UnlockVerification.MISSING
+        }
+    }
+
+    private fun displayFlag(name: String, fallback: Int): Int = runCatching {
+        android.view.Display::class.java.getDeclaredField(name).let { field ->
+            field.isAccessible = true
+            field.getInt(null)
+        }
+    }.getOrDefault(fallback)
+
+    /**
+     * Cache only this firmware's structural capability. Build.FINGERPRINT
+     * changes after an OTA, naturally causing a fresh probe.
+     */
+    private fun readUnlockedGroupCapability(): Int =
+        runCatching {
+            val key = capabilityKey()
+            com.portalpad.app.PortalPadApp.instance
+                .getSharedPreferences(CAPABILITY_PREFS, android.content.Context.MODE_PRIVATE)
+                .getInt(key, CAPABILITY_UNKNOWN)
+        }.getOrDefault(CAPABILITY_UNKNOWN)
+
+    private fun writeUnlockedGroupCapability(value: Int) {
+        runCatching {
+            val key = capabilityKey()
+            com.portalpad.app.PortalPadApp.instance
+                .getSharedPreferences(CAPABILITY_PREFS, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putInt(key, value)
+                .apply()
+        }
+    }
+
+    private fun capabilityKey(): String =
+        "unlocked_group_sdk${android.os.Build.VERSION.SDK_INT}_" +
+            Integer.toHexString(android.os.Build.FINGERPRINT.hashCode()) + "_" +
+            (backend?.javaClass?.simpleName ?: "no_backend")
+
+    private enum class UnlockVerification { CONFIRMED, MISSING, UNKNOWN }
 
     private fun obtainPlaceholderSurface(width: Int, height: Int): Surface {
         val w = width.coerceAtLeast(1); val h = height.coerceAtLeast(1)
@@ -562,5 +761,10 @@ class AirGlassesSession(private val backendProvider: () -> BoundShellBackend?) {
         const val VD_FLAG_OWN_FOCUS = 1 shl 14                      // 16384
         const val VD_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15          // 32768
         const val VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 16 // 65536
+
+        private const val CAPABILITY_PREFS = "portalpad_display_capabilities"
+        private const val CAPABILITY_UNKNOWN = 0
+        private const val CAPABILITY_SUPPORTED = 1
+        private const val CAPABILITY_UNSUPPORTED = 2
     }
 }

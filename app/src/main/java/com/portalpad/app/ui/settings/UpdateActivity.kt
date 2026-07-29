@@ -1,7 +1,6 @@
 package com.portalpad.app.ui.settings
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -112,7 +111,7 @@ import kotlinx.coroutines.withContext
  *    DELETED by the uninstall step, so the button opens the release page in
  *    the browser instead (browser downloads survive uninstall).
  */
-class UpdateActivity : ComponentActivity() {
+class UpdateActivity : com.portalpad.app.PinnedDensityActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {

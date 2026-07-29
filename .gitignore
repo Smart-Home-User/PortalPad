@@ -28,9 +28,23 @@ keystore.properties
 
 # Built APK output (goes to GitHub Releases, not the repo)
 app/release/
+*.apk
 
 # Session handoff notes — internal, deliberately never published
 handoff*.md
+
+# Local device investigation and diagnostic captures
+/.tmp-*/
+/portalpad-*-cycle.mp4
+/*-logcat.txt
+/vlc-log.txt
+
+# Additional signing and private configuration
+key.properties
+*.p12
+*.pem
+.env
+.env.*
 
 # Keep the wrapper jar so checkouts can './gradlew' immediately
 !gradle/wrapper/gradle-wrapper.jar

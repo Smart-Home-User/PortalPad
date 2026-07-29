@@ -3,6 +3,7 @@ package com.portalpad.app.ui.settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -83,6 +84,7 @@ import com.portalpad.app.data.removeRecursive
 import androidx.datastore.preferences.core.edit
 import com.portalpad.app.data.InputMode
 import com.portalpad.app.data.PreferencesRepository
+import com.portalpad.app.service.XrealBeamProSettings
 import com.portalpad.app.ui.common.PageScrollChevrons
 import com.portalpad.app.ui.common.PageScrollbar
 import com.portalpad.app.shizuku.ShizukuManager
@@ -150,6 +152,9 @@ fun SettingsScreen(
     // interfaces open) launched from the Start tab's Home/Back buttons. "Back"
     // returns to Start.
     var showControlsSubpage by remember { mutableStateOf(false) }
+    // Full Display tuning page shared with the display pill above the
+    // Trackpad/Remote/Air Mouse interfaces.
+    var showDisplaySubpage by remember { mutableStateOf(false) }
     // Start-setup subpage: a focused checklist (overlay, privilege, and an
     // optional notification-access question) gating a Continue button that
     // actually starts the service. Reached when the user taps Start Service while
@@ -178,6 +183,10 @@ fun SettingsScreen(
                     isAirMouse = false,
                     onBack = { showControlsSubpage = false },
                 )
+            }
+        } else if (showDisplaySubpage) {
+            Box(Modifier.padding(pad)) {
+                DisplaySubpage(onBack = { showDisplaySubpage = false })
             }
         } else {
         Column(Modifier.padding(pad).fillMaxSize()) {
@@ -381,7 +390,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.titleLarge,
                         )
                     }
-                    DisplayTab()
+                    DisplayTab(onOpenDisplaySettings = { showDisplaySubpage = true })
                 }
             } else if (showWallpaperPicker) {
                 Column(Modifier.fillMaxSize()) {
@@ -1643,7 +1652,7 @@ private fun ResourcesPage() {
                 Spacer(Modifier.height(2.dp))
                 com.portalpad.app.ui.common.OpenInRow(
                     destinations = listOf(
-                        com.portalpad.app.ui.common.gitHubDest { openUrl(ctx, "https://github.com/thedjchi/Shizuku") },
+                        com.portalpad.app.ui.common.gitHubDest { openUrl(ctx, com.portalpad.app.ui.common.SHIZUKU_BUILD_URL) },
                     ),
                 )
 
@@ -1822,6 +1831,30 @@ private fun ResourcesPage() {
                             label = "Kodi.tv",
                             onClick = { openUrl(ctx, "https://kodi.tv/download/android/") },
                         ),
+                    ),
+                )
+
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Key Mapper & Floating Buttons",
+                    color = AbOnSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Text(
+                    "Remap phone buttons, keyboards, gamepads, mice, and custom floating controls. Build powerful macros with taps, gestures, media controls, app launches, repeating actions, and per-app conditions.",
+                    color = AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(2.dp))
+                com.portalpad.app.ui.common.OpenInRow(
+                    destinations = listOf(
+                        com.portalpad.app.ui.common.playStoreDest {
+                            openStore(ctx, "io.github.sds100.keymapper")
+                        },
+                        com.portalpad.app.ui.common.gitHubDest {
+                            openUrl(ctx, "https://github.com/keymapperorg/KeyMapper")
+                        },
                     ),
                 )
             }
@@ -2104,7 +2137,20 @@ private fun ModeDebugStrip(
     val modeColor = if (fullFeatures) AbOnSurface else Color(0xFFE6B800)
     // Discoverability hint shown only in the (tappable) warning state. None routes to
     // Start > Setup; Shizuku/Root run their in-place fix (popup / root grant).
-    val warnSuffix = if (accessMode == AccessMode.NONE) "· Tap to set up" else "· Tap to fix"
+    // SHIZUKU CHOSEN BUT NOT INSTALLED is called out separately: "Tap to fix"
+    // opened the Shizuku control dialog - auth key, Start/Stop, Open Shizuku -
+    // every control of which needs an app that is not there. Label and action
+    // both become "install" instead of promising a fix we cannot perform.
+    val modeStripCtx = LocalContext.current
+    val shizukuMissing = accessMode == AccessMode.SHIZUKU &&
+        !remember(accessMode, shizukuStatus) {
+            com.portalpad.app.ui.common.isShizukuInstalled(modeStripCtx)
+        }
+    val warnSuffix = when {
+        accessMode == AccessMode.NONE -> "· Tap to set up"
+        shizukuMissing -> "· Install Shizuku"
+        else -> "· Tap to fix"
+    }
 
     // Long-press the "Mode: Shizuku" text to open the Shizuku start/stop control,
     // matching the trackpad/remote interface. Gated to Shizuku mode.
@@ -2122,7 +2168,12 @@ private fun ModeDebugStrip(
     //   None    → jump to the System tab privilege picker (onFixPrivilege).
     val onModeWarning: () -> Unit = {
         when (accessMode) {
-            AccessMode.SHIZUKU -> showShizukuDialog = true
+            AccessMode.SHIZUKU ->
+                if (shizukuMissing) {
+                    com.portalpad.app.ui.common.openShizukuOrInstall(modeStripCtx)
+                } else {
+                    showShizukuDialog = true
+                }
             AccessMode.ROOT -> {
                 warnScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     app.root.refresh()
@@ -3132,7 +3183,10 @@ private fun StartSetupPage(
                         met = accessibilityEnabledNow,
                         title = "Enable PortalPad accessibility",
                         detail = if (accessibilityEnabledNow) "Status: Enabled" else "Status: Not enabled",
-                        actionLabel = if (privilegeReady && !restrictedHelper) "Tap to enable" else "Open Accessibility",
+                        // Once manual setup is needed, both destinations live
+                        // together below the note instead of splitting one
+                        // above it and one below it.
+                        actionLabel = if (privilegeReady && !restrictedHelper) "Tap to enable" else "",
                         onAction = {
                             if (privilegeReady && !restrictedHelper) {
                                 // Root/Shizuku present: enable the service directly via a
@@ -3211,15 +3265,71 @@ private fun StartSetupPage(
                                     color = AbDanger.copy(alpha = 0.9f),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                                Text(
-                                    "Open app info",
-                                    color = AbPrimaryBright,
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = MaterialTheme.typography.bodySmall,
+                                // Two related manual-setup destinations, centred
+                                // as one action group. A real hairline divider
+                                // separates them more cleanly than a "|" glyph;
+                                // 12dp either side keeps it visible without
+                                // making the links feel unrelated.
+                                Row(
                                     modifier = Modifier
-                                        .padding(top = 4.dp)
-                                        .clickable { openIntent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS) },
-                                )
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    // Equal halves put the divider on the exact
+                                    // centreline of the red note above. The old
+                                    // content-sized Row centred the combined
+                                    // labels, but the longer right label made
+                                    // the pair look shifted to that side.
+                                    Box(
+                                        Modifier.weight(1f),
+                                        contentAlignment = Alignment.CenterEnd,
+                                    ) {
+                                        Text(
+                                            "Open Accessibility",
+                                            color = AbPrimaryBright,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    openIntent(
+                                                        android.provider.Settings
+                                                            .ACTION_ACCESSIBILITY_SETTINGS,
+                                                    )
+                                                }
+                                                .padding(horizontal = 2.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Box(
+                                        Modifier
+                                            .width(1.dp)
+                                            .height(16.dp)
+                                            .background(AbOnSurfaceDim.copy(alpha = 0.35f)),
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Box(
+                                        Modifier.weight(1f),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        Text(
+                                            "Open PortalPad app info",
+                                            color = AbPrimaryBright,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    openIntent(
+                                                        android.provider.Settings
+                                                            .ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                    )
+                                                }
+                                                .padding(horizontal = 2.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
                             }
                         } else null,
                     )
@@ -4062,6 +4172,98 @@ private fun StartTab(onEnableClick: () -> Unit, onGoToSystemTab: () -> Unit, onG
     }
 }
 
+/**
+ * Divider plus a CENTRED action group, closing out a device section.
+ *
+ * Every section ends with one so the "here is what to do" controls read as a
+ * deliberate zone rather than more prose. Descriptive text above stays LEFT
+ * aligned - centred paragraphs are measurably harder to read, since every line
+ * starts at a different x. Toggle rows are never placed in here either: they
+ * are full-width label-left/switch-right controls and cannot centre.
+ */
+@Composable
+private fun DeviceActionZone(
+    showDivider: Boolean = true,
+    topGap: androidx.compose.ui.unit.Dp = 10.dp,
+    bottomGap: androidx.compose.ui.unit.Dp = 4.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    if (showDivider) {
+        Spacer(Modifier.height(12.dp))
+        androidx.compose.material3.HorizontalDivider(
+            modifier = Modifier.padding(horizontal = 24.dp),
+            thickness = 1.dp,
+            // FAINT on purpose (SH): it separates without drawing attention.
+            // AbPrimaryDim read as a hard rule against this background.
+            color = AbOnSurfaceDim.copy(alpha = 0.2f),
+        )
+    }
+    // EQUAL GAPS BY CONSTRUCTION, from one shared target:
+    //     above = topGap + (padding carried by the element ABOVE the zone)
+    //     below = bottomGap + 10dp (the enclosing Box's bottom padding)
+    // Target is ACTION_ZONE_GAP; each caller passes topGap = target minus
+    // whatever padding its preceding element already contributes, and
+    // bottomGap = target minus the Box's 10dp.
+    //
+    // WHY bottomGap EXISTS AT ALL: without it only the TOP was adjustable and
+    // the bottom was fixed by the Box, so the two could never be made equal -
+    // raising the top merely swapped which side was larger. Two rounds of
+    // tuning failed to converge before this was added.
+    Spacer(Modifier.height(topGap))
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        content = content,
+    )
+    Spacer(Modifier.height(bottomGap))
+}
+
+/**
+ * Target optical gap above and below every device action zone. One knob: if
+ * the zones look lopsided, change THIS, not the individual call sites.
+ */
+private val ACTION_ZONE_GAP = 14.dp
+
+/**
+ * Manual "reconnect the display" escape hatch, shown only where the device
+ * has a safe display-cycle lever (see DisplayReconnect.reconnectMethod). A secondary text
+ * link rather than a button: it blanks the display for a few seconds and kills
+ * any running session, so it must not look routine.
+ *
+ * The caption differs by lever because the OUTCOME differs. On Pixel it exists
+ * to re-raise the Desktop/Mirror sheet; on Samsung there is no such sheet and
+ * it is simply a replug without touching the cable. Saying "asks again how to
+ * use the display" on an S24 would be a lie.
+ */
+@Composable
+private fun ReconnectDisplayAction(
+    enabled: Boolean,
+    method: com.portalpad.app.service.DisplayReconnect.ReconnectMethod,
+    onTap: () -> Unit,
+) {
+    if (method == com.portalpad.app.service.DisplayReconnect.ReconnectMethod.NONE) return
+    Text(
+        // "Tap to ..." ONLY while it can be tapped - the app's convention for
+        // tappable text that is not a bordered button. Dropping it when dim
+        // keeps the invitation from promising something it cannot do.
+        if (enabled) "Tap to reconnect display" else "Reconnect display",
+        color = if (enabled) AbPrimaryBright else AbOnSurfaceDim,
+        style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier
+            .clickable(enabled = enabled) { onTap() }
+            .padding(vertical = 4.dp),
+    )
+    Text(
+        // A dim control must always say WHY. Keeping a caption in BOTH states
+        // also stops the layout jumping on plug/unplug.
+        if (!enabled) "Connect an external display first."
+        else "Briefly disconnects and reconnects the display.",
+        color = AbOnSurfaceMuted,
+        style = MaterialTheme.typography.labelSmall,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DeviceTakeoverNote() {
     val app = PortalPadApp.instance
@@ -4069,15 +4271,37 @@ private fun DeviceTakeoverNote() {
     val scope = rememberCoroutineScope()
     val accessMode by app.prefs.accessMode.collectAsState(initial = AccessMode.NONE)
     val shizukuStatus by app.shizuku.status.collectAsState()
+    // Guidance-card hierarchy: the warning keeps its muted red, available
+    // instructions use a softer lavender-white than the app's primary text,
+    // body copy uses AbOnSurfaceMuted, and disabled words remain readable at
+    // the full tertiary token. Extra alpha belongs on disabled outlines, not
+    // on text the user still needs to understand.
+    val guidanceEnabled = AbOnSurface.copy(alpha = 0.82f)
+    val guidanceDisabled = AbOnSurfaceDim
 
     val isSamsung = android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true)
     val hasXrealGlasses = remember {
-        context.packageManager.getLaunchIntentForPackage("com.xreal.evapro.nebula") != null
+        XrealBeamProSettings.isAvailable(context)
     }
     val hasMotoConnect = remember {
         context.packageManager.getLaunchIntentForPackage("com.motorola.mobiledesktop") != null
     }
-    if (!isSamsung && !hasXrealGlasses && !hasMotoConnect) return
+    // Stock Android (Pixel) raises its own "Connect to external display" sheet
+    // on connect, and choosing Mirror leaves PortalPad without the separate
+    // display it needs - in EVERY mode, theater included.
+    // This flag gates GUIDANCE TEXT only. The auto-answer behaviour itself is
+    // capability-detected (it matches a systemui VIEW ID that only exists on
+    // ROMs which show the sheet), per the standing rule that behaviour must
+    // not be manufacturer-gated.
+    val isPixel = remember {
+        (android.os.Build.BRAND.equals("google", ignoreCase = true) ||
+            android.os.Build.MANUFACTURER.equals("google", ignoreCase = true)) &&
+            android.os.Build.MODEL.startsWith("Pixel", ignoreCase = true)
+    }
+    // NO EARLY RETURN any more: a device with no specific guidance still shows
+    // the Note (so the user knows something might need doing) but NOT "Adjust
+    // these settings first:" nor any empty steps under it - SH's requirement.
+    val hasGuidance = isSamsung || hasXrealGlasses || hasMotoConnect || isPixel
 
     // Pick the privilege backend by ACTUAL readiness, not the mode label, so a
     // bound Shizuku still drives DeX even when the access-mode pref is NONE
@@ -4130,6 +4354,257 @@ private fun DeviceTakeoverNote() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
+    // Pixel-section state. Hoisted for the same reason as stopDexOnStart
+    // above: read unconditionally so the hook count stays stable whichever
+    // device sections render.
+    val autoDesktopPref by app.prefs.bool(
+        PreferencesRepository.Keys.AUTO_DESKTOP_ON_CONNECT, default = true,
+    ).collectAsState(initial = true)
+    // Optimistic UI (standing rule): the switch repaints from local state on
+    // tap, DataStore reconciles through the LaunchedEffect.
+    var autoDesktopLocal by remember { mutableStateOf(autoDesktopPref) }
+    LaunchedEffect(autoDesktopPref) { autoDesktopLocal = autoDesktopPref }
+    // Reuses dexRefresh, which the DisposableEffect above already bumps on
+    // ON_RESUME. DisplayManager registration gates reconnect and Pixel display-
+    // settings actions; while Android's connection sheet is pending, those
+    // controls remain dim until the user or the auto-answer chooses a mode.
+    val externalIdForLink by app.externalDisplayId.collectAsState()
+    // Display add/remove straight from the framework.
+    // NOT PortalPadApp.externalDisplayId on its own: that flow is maintained
+    // only by the foreground SERVICE, so with the service stopped, plugging a
+    // display in fired NOTHING and both controls stayed grey until the next
+    // resume - SH hit exactly that and found screen-off/on "fixed" it.
+    // DisplayManager notifies regardless of our service state.
+    var displayTick by remember { mutableIntStateOf(0) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) { displayTick++ }
+            override fun onDisplayRemoved(displayId: Int) { displayTick++ }
+            // DELIBERATELY IGNORED. onDisplayChanged fires constantly - cursor
+            // motion alone triggers it, which is the documented feedback loop
+            // that once tore down and rebuilt the VD dozens of times per second
+            // (see refreshExternalDisplay's idempotent fast path). Re-probing
+            // here would still perform unnecessary work on every cursor move.
+            override fun onDisplayChanged(displayId: Int) = Unit
+        }
+        runCatching { dm?.registerDisplayListener(listener, null) }
+        onDispose { runCatching { dm?.unregisterDisplayListener(listener) } }
+    }
+    // DisplayManager is free, instant and reactive through the listener above.
+    val displayLinkPresent = remember(dexRefresh, externalIdForLink, displayTick) {
+        com.portalpad.app.service.DisplayReconnect.externalDisplayRegistered(context)
+    }
+    // Which reconnect lever this device has. Resolved once off the main thread;
+    // re-keyed on privReady because it needs the privileged backend to answer.
+    var reconnectMethod by remember {
+        mutableStateOf(com.portalpad.app.service.DisplayReconnect.ReconnectMethod.NONE)
+    }
+    LaunchedEffect(privReady) {
+        reconnectMethod = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO,
+        ) {
+            com.portalpad.app.service.DisplayReconnect.reconnectMethod(
+                runCatching { app.access }.getOrNull(),
+            )
+        }
+    }
+    // Shizuku missing while the mode is set to Shizuku. Re-read on ON_RESUME
+    // (dexRefresh) so installing it and coming back updates the block.
+    val shizukuInstalled = remember(dexRefresh) {
+        com.portalpad.app.ui.common.isShizukuInstalled(context)
+    }
+    // Root specifically, NOT privReady: in Root mode privReady can be true via
+    // the Shizuku fallback, which would hide a notice the user still needs.
+    val rootReady = remember(dexRefresh, rootRequested, accessMode) {
+        if (accessMode == AccessMode.ROOT || rootRequested) {
+            runCatching { app.root.isReady }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+    // Beam Pro's Air Casting property is protected from shell/Shizuku, even
+    // though My Glasses exposes the matching provider row. Only show a real
+    // switch after Root is explicitly selected/requested and verified.
+    var beamAirCastingEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var beamAirCastingBusy by remember { mutableStateOf(false) }
+    var beamAirCastingChanged by remember { mutableStateOf(false) }
+    LaunchedEffect(hasXrealGlasses, rootReady, dexRefresh) {
+        if (!hasXrealGlasses || !rootReady) {
+            beamAirCastingEnabled = null
+            beamAirCastingBusy = false
+            return@LaunchedEffect
+        }
+        beamAirCastingBusy = true
+        beamAirCastingEnabled = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO,
+        ) {
+            XrealBeamProSettings.readAirCastingState(context, app.root)
+                .verifiedEnabled
+        }
+        beamAirCastingBusy = false
+    }
+    val onBeamAirCastingChanged: (Boolean) -> Unit = { enabled ->
+        if (rootReady && !beamAirCastingBusy) {
+            val previous = beamAirCastingEnabled
+            beamAirCastingEnabled = enabled
+            beamAirCastingBusy = true
+            scope.launch {
+                val confirmed = kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO,
+                ) {
+                    XrealBeamProSettings.setAirCastingEnabled(
+                        context,
+                        app.root,
+                        enabled,
+                    )
+                }
+                if (confirmed) {
+                    beamAirCastingEnabled = enabled
+                    beamAirCastingChanged = true
+                    android.widget.Toast.makeText(
+                        context,
+                        "Default Air Casting ${if (enabled) "enabled" else "disabled"} — " +
+                            "unplug and replug your glasses",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    beamAirCastingEnabled = previous
+                    android.widget.Toast.makeText(
+                        context,
+                        "Couldn’t change Default Air Casting",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                beamAirCastingBusy = false
+            }
+        }
+    }
+    val a11yEnabled = remember(dexRefresh) {
+        runCatching {
+            android.provider.Settings.Secure.getString(
+                context.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )?.contains(context.packageName) == true
+        }.getOrDefault(false)
+    }
+    // Pixel's reconnect behavior is an Android per-display setting. Keep the
+    // last value successfully read from the system so a temporary Shizuku/root
+    // loss disables the picker without making its displayed choice jump.
+    // Derive directly from the collected preference instead of the App's
+    // asynchronously mirrored mode, so switching access source immediately
+    // moves this composable onto the new backend's readyFlow.
+    val pixelBoundBackend = when (accessMode) {
+        AccessMode.SHIZUKU -> app.shizukuClickBackend
+        AccessMode.ROOT -> app.rootClickBackend
+        AccessMode.NONE -> null
+    }
+    val noPixelBackendReady = remember {
+        kotlinx.coroutines.flow.MutableStateFlow(false)
+    }
+    val pixelBackendReady by (
+        pixelBoundBackend?.readyFlow ?: noPixelBackendReady
+        ).collectAsState()
+    var pixelConnectionPreference by remember {
+        mutableIntStateOf(com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_UNSUPPORTED)
+    }
+    var pixelPreferenceUnsupported by remember { mutableStateOf(false) }
+    var pixelPreferenceBusy by remember { mutableStateOf(true) }
+    var pixelPreferenceExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(
+        isPixel,
+        pixelBoundBackend,
+        pixelBackendReady,
+        displayLinkPresent,
+        displayTick,
+        dexRefresh,
+    ) {
+        if (!isPixel || !pixelBackendReady || !displayLinkPresent) return@LaunchedEffect
+        val backend = pixelBoundBackend ?: return@LaunchedEffect
+        pixelPreferenceBusy = true
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            backend.getExternalDisplayConnectionPreference()
+        }
+        when (result) {
+            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_ASK,
+            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_SEPARATE,
+            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_MIRROR,
+            -> {
+                pixelConnectionPreference = result
+                pixelPreferenceUnsupported = false
+            }
+            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_UNSUPPORTED ->
+                pixelPreferenceUnsupported = true
+        }
+        pixelPreferenceBusy = false
+    }
+    val pixelPreferenceEnabled =
+        pixelBackendReady &&
+            displayLinkPresent &&
+            !pixelPreferenceUnsupported &&
+            !pixelPreferenceBusy
+    val pixelPreferenceHelper = when {
+        accessMode == AccessMode.NONE ->
+            "Choose Shizuku or Root to change this setting."
+        accessMode == AccessMode.SHIZUKU && !pixelBackendReady ->
+            "Start or authorize Shizuku to change this setting."
+        accessMode == AccessMode.ROOT && !pixelBackendReady ->
+            "Set up or grant root to change this setting."
+        !displayLinkPresent ->
+            "Connect an external display to change this setting."
+        pixelPreferenceUnsupported ->
+            "This Android version doesn't expose this setting."
+        pixelPreferenceBusy ->
+            "Applying…"
+        else -> null
+    }
+    val onPixelPreferenceSelected: (Int) -> Unit = { requested ->
+        pixelPreferenceExpanded = false
+        val backend = pixelBoundBackend
+        if (backend != null && pixelPreferenceEnabled) {
+            scope.launch {
+                pixelPreferenceBusy = true
+                val confirmed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val written = backend.setExternalDisplayConnectionPreference(requested)
+                    if (written) backend.getExternalDisplayConnectionPreference()
+                    else com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_UNSUPPORTED
+                }
+                if (confirmed == requested) {
+                    pixelConnectionPreference = confirmed
+                    pixelPreferenceUnsupported = false
+                } else {
+                    android.widget.Toast.makeText(
+                        context,
+                        "Couldn’t change the display connection setting",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                pixelPreferenceBusy = false
+            }
+        }
+    }
+
+    val onReconnectTap: () -> Unit = {
+        scope.launch {
+            runCatching {
+                android.widget.Toast.makeText(
+                    context,
+                    "Reconnecting the external display",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.portalpad.app.service.DisplayReconnect.reconnectDisplay(
+                    context,
+                    runCatching { app.access }.getOrNull(),
+                    "manual",
+                    minIntervalMs = com.portalpad.app.service
+                        .DisplayReconnect.USER_INITIATED_FLOOR_MS,
+                )
+            }
+        }
+    }
+
     Box(
         Modifier
             .fillMaxWidth()
@@ -4152,24 +4627,41 @@ private fun DeviceTakeoverNote() {
                 color = Color(0xFFD98A8A),
                 style = MaterialTheme.typography.bodySmall,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Adjust these settings first:",
-                color = Color(0xFFD98A8A),
-                style = MaterialTheme.typography.bodySmall,
-            )
+            if (hasGuidance) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Adjust these settings first:",
+                    // BOLD and neutral. It introduces the device sections below,
+                    // but was plain while those headings are SemiBold - a parent
+                    // label lighter than its children reads as a mistake.
+                    // Neutral because only the Note above is a WARNING; these are
+                    // instructions, and painting the whole box alarm-red made it
+                    // read as an error state when most of it is ordinary
+                    // guidance. The red border and the warning glyph still carry
+                    // the caution.
+                    color = guidanceEnabled,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
 
             if (isSamsung) {
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "Samsung DeX:",
-                    color = Color(0xFFD98A8A),
+                    color = guidanceEnabled,
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
                     "How to disable DeX (video)",
                     color = AbPrimaryBright,
+                    // Underlined: these leave the app for a web page and had no
+                    // affordance beyond colour. The in-app "Tap to reconnect
+                    // display" is deliberately NOT underlined - it says "Tap
+                    // to" already, and underline conventionally means "opens a
+                    // page", which it does not.
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4192,7 +4684,9 @@ private fun DeviceTakeoverNote() {
                 )
 
                 Spacer(Modifier.height(5.dp))
-                val disableTint = if (canDisable) AbPrimaryBright else AbOnSurfaceDim.copy(alpha = 0.4f)
+                val disableTextTint = if (canDisable) AbPrimaryBright else guidanceDisabled
+                val disableBorderTint =
+                    if (canDisable) AbPrimaryBright else guidanceDisabled.copy(alpha = 0.45f)
                 // Blind toggle of the Samsung DeX quick-settings tile. Tap disables
                 // (only when DeX is on); long-press asks before ENABLING, since
                 // turning DeX on switches to desktop mode and takes over the screen.
@@ -4209,68 +4703,133 @@ private fun DeviceTakeoverNote() {
                         dexRefresh++
                     }
                 }
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .border(1.dp, disableTint, RoundedCornerShape(8.dp))
-                        .pointerInput(canDisable) {
-                            detectTapGestures(
-                                onTap = { if (canDisable) toggleDexTile() },
-                                onLongPress = { showEnableDexConfirm = true },
-                            )
-                        }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                ) {
+                // Extracted so the two layouts below share one definition
+                // instead of duplicating the gesture wiring.
+                val disableDexButton: @Composable () -> Unit = {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, disableBorderTint, RoundedCornerShape(8.dp))
+                            .pointerInput(canDisable) {
+                                detectTapGestures(
+                                    onTap = { if (canDisable) toggleDexTile() },
+                                    onLongPress = { showEnableDexConfirm = true },
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            "Disable DeX",
+                            color = disableTextTint,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                val disableDexHint: @Composable () -> Unit = {
                     Text(
-                        "Disable DeX",
-                        color = disableTint,
-                        fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.bodySmall,
+                        // SHORTENED so it fits ONE line in a narrow column.
+                        // SH wanted "above to enable DeX." on a second line, but a
+                        // natural wrap breaks where the words fit, not where you
+                        // want: at ~155dp this would have broken after "above".
+                        // Hitting SH's exact break needs a 115-130dp column - a
+                        // ~15dp window that moves with font size - or a hardcoded
+                        // \n, correct at one size and one language. Removing the
+                        // wrap removes the problem, and "the button above" is
+                        // redundant with the button sitting directly above it.
+                        "Long-press to enable DeX.",
+                        color = AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
 
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Long-press the button above to enable DeX.",
-                    color = AbOnSurfaceMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-
-                // Samsung-only: standing preference to turn DeX off whenever the
-                // PortalPad service starts, so DeX and our VirtualDisplay don't
-                // fight over the external display. Gated to isSamsung && privReady
-                // (without privilege we couldn't act on DeX anyway). Visible
-                // regardless of DeX's current on/off state — it governs FUTURE
-                // starts. The "only if currently on" guard lives at execution
-                // time in the foreground service, not here.
+                Spacer(Modifier.height(5.dp))
+                // TWO COLUMNS when the toggle exists (SH's layout): the Disable
+                // button and the Stop-DeX switch sit on the same line.
+                //
+                // WEIGHTS ARE 1f/2f, NOT EVEN. The right side has to fit
+                // "Stop DeX when PortalPad starts" on ONE line beside a 52dp
+                // switch (~225dp of the ~355dp usable width), while the left
+                // only needs "Long-press the button" (~115dp). An even split
+                // forced the label to wrap, which is what SH was seeing.
+                //
+                // The line breaks are NOT hardcoded anywhere: each side wraps
+                // naturally at its width. A literal break would be right only at
+                // one font size, one screen width and in English. At a large
+                // system font this reflows rather than clipping.
                 if (isSamsung && privReady) {
-                    Spacer(Modifier.height(8.dp))
+                    // CENTRED AS A PAIR (SH). Neither column is weighted, so each
+                    // sizes to its content and Arrangement.Center balances the two
+                    // in the box. This SUPERSEDES the earlier flush-right
+                    // arrangement, where the left column was weighted to absorb the
+                    // slack and push the label to the box edge.
+                    // Now identical in shape to the no-privilege row below, so the
+                    // old "these two rows are deliberately different" note no
+                    // longer applies - they should stay in step.
                     Row(
                         Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.Top,
                     ) {
-                        Text(
-                            "Stop DeX when PortalPad starts",
-                            color = AbOnSurface,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = stopDexOnStart,
-                            onCheckedChange = { v ->
-                                scope.launch {
-                                    app.prefs.setBool(
-                                        PreferencesRepository.Keys.STOP_DEX_ON_START, v,
-                                    )
-                                }
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedTrackColor = AbPrimary,
-                                checkedThumbColor = AbPrimaryBright,
-                                uncheckedTrackColor = AbSurfaceElevated,
-                                uncheckedThumbColor = AbOnSurfaceDim,
-                            ),
-                        )
+                        // Centred internally so the button sits over its hint,
+                        // mirroring the switch column.
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            disableDexButton()
+                            Spacer(Modifier.height(4.dp))
+                            disableDexHint()
+                        }
+                        Spacer(Modifier.width(DEX_COLUMN_GAP))
+                        // Sizes to its label; the switch centres over it. With the
+                        // row centred, this no longer reaches the box's right edge -
+                        // that flush-right behaviour was superseded by SH's
+                        // centre-the-pair request.
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            // MATERIAL3 WRAPS Switch IN A 48dp MINIMUM INTERACTIVE
+                            // TARGET while the visible track is only 32dp - so it
+                            // is centred with ~8dp of invisible padding above, and
+                            // top-aligning the COLUMNS aligned the boxes, not the
+                            // visuals. That 8dp is exactly the offset SH saw; no
+                            // alignment change could fix it because the space is
+                            // inside the component.
+                            // Dropping the enforcement makes the box 52x32, level
+                            // with the ~32dp Disable DeX button and visibly smaller,
+                            // which is what SH asked for.
+                            // COST, accepted: the tap area goes 48dp -> 32dp tall.
+                            // It stays 52dp wide and nothing else in the row is
+                            // clickable, so a miss simply does nothing. Revert this
+                            // one CompositionLocalProvider to undo.
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                androidx.compose.material3
+                                    .LocalMinimumInteractiveComponentEnforcement provides false,
+                            ) {
+                            Switch(
+                                checked = stopDexOnStart,
+                                onCheckedChange = { v ->
+                                    scope.launch {
+                                        app.prefs.setBool(
+                                            PreferencesRepository.Keys.STOP_DEX_ON_START, v,
+                                        )
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = AbPrimary,
+                                    checkedThumbColor = AbPrimaryBright,
+                                    uncheckedTrackColor = AbSurfaceElevated,
+                                    uncheckedThumbColor = AbOnSurfaceDim,
+                                ),
+                            )
+                            }
+                            // 4dp, matching the left column's gap under the button,
+                            // so this label lands level with the hint opposite.
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Stop DeX when PortalPad starts",
+                                color = guidanceEnabled,
+                                // Left unconstrained rather than maxLines = 1: at a
+                                // large system font it should wrap, not clip.
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
                     }
                 }
 
@@ -4311,68 +4870,187 @@ private fun DeviceTakeoverNote() {
                 }
 
                 if (!privReady) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "Needs Shizuku or root to read or disable DeX.",
-                        color = AbOnSurfaceMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                    Spacer(Modifier.height(5.dp))
-                    when (accessMode) {
-                        AccessMode.SHIZUKU -> {
-                            if (shizukuStatus == ShizukuManager.Status.NEEDS_PERMISSION) {
-                                DexSetupButton("Authorize Shizuku") {
-                                    app.shizuku.requestPermission()
-                                    scope.launch {
-                                        kotlinx.coroutines.delay(800)
-                                        app.shizuku.refresh()
-                                        dexRefresh++
-                                    }
-                                }
-                            } else {
-                                DexSetupButton("Open Shizuku") { openShizukuApp(context) }
+                    // The setup buttons, unchanged - just lifted into a lambda so
+                    // both layouts below can place them.
+                    val setupButtons: @Composable () -> Unit = {
+        when (accessMode) {
+            AccessMode.SHIZUKU -> {
+                if (shizukuStatus == ShizukuManager.Status.NEEDS_PERMISSION) {
+                    DexSetupButton("Authorize Shizuku") {
+                        app.shizuku.requestPermission()
+                        scope.launch {
+                            kotlinx.coroutines.delay(800)
+                            app.shizuku.refresh()
+                            dexRefresh++
+                        }
+                    }
+                } else {
+                    // Label follows what the tap can actually DO. With Shizuku
+                    // missing, "Open Shizuku" promised something impossible;
+                    // openShizukuApp now routes to the build page instead of
+                    // silently doing nothing, so the label has to say so.
+                    DexSetupButton(
+                        if (shizukuInstalled) "Open Shizuku" else "Install Shizuku",
+                    ) { openShizukuApp(context) }
+                }
+            }
+            AccessMode.ROOT -> {
+                DexSetupButton("Request Root") {
+                    rootRequested = true
+                    scope.launch {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            runCatching { app.root.refresh() }
+                        }
+                        dexRefresh++
+                    }
+                }
+            }
+            else -> {
+                val shizukuAuth = shizukuStatus == ShizukuManager.Status.NEEDS_PERMISSION
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DexSetupButton(
+                        when {
+                            !shizukuInstalled -> "Install Shizuku"
+                            shizukuAuth -> "Authorize Shizuku"
+                            else -> "Open Shizuku"
+                        },
+                        Modifier.weight(1f),
+                    ) {
+                        if (shizukuAuth) {
+                            app.shizuku.requestPermission()
+                            scope.launch {
+                                kotlinx.coroutines.delay(800)
+                                app.shizuku.refresh()
+                                dexRefresh++
+                            }
+                        } else {
+                            openShizukuApp(context)
+                        }
+                    }
+                    DexSetupButton("Request Root", Modifier.weight(1f)) {
+                        rootRequested = true
+                        scope.launch {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching { app.root.refresh() }
+                            }
+                            dexRefresh++
+                        }
+                    }
+                }
+            }
+        }
+                    }
+                    // THREE ACROSS only when there is exactly ONE setup button.
+                    // The Shizuku+Root pair already fills the width on its own, so
+                    // that case keeps the original stack.
+                    val oneSetupButton =
+                        accessMode == AccessMode.SHIZUKU || accessMode == AccessMode.ROOT
+                    // SHIZUKU CHOSEN BUT NOT INSTALLED -> say nothing here.
+                    // The "Shizuku is not installed:" notice further down already
+                    // states exactly this and links to the build, so a second
+                    // message plus an Install button would say it twice in one box
+                    // (SH spotted it in build 44). Adding that notice without
+                    // removing the path it superseded was the mistake.
+                    // With no right column left to balance against, the pair is
+                    // CENTRED in the box (SH). Each child centres independently in
+                    // the full width, so the narrower button lands centred over the
+                    // wider hint - the same shape as the other action groups.
+                    val shizukuMissing =
+                        accessMode == AccessMode.SHIZUKU && !shizukuInstalled
+                    if (shizukuMissing) {
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            disableDexButton()
+                            Spacer(Modifier.height(4.dp))
+                            disableDexHint()
+                        }
+                    } else if (oneSetupButton) {
+                        // CENTRED as a pair (SH). Both columns are content-sized,
+                        // so Arrangement.Center balances them in the box instead of
+                        // packing them left. The toggle row above now uses the SAME
+                        // arrangement, so these two should be kept in step rather
+                        // than drifting apart.
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            // NEITHER column is weighted here, unlike the toggle
+                            // row. A weighted left column expands to fill and
+                            // shoves this pair to the far right; with both sized to
+                            // content they pack from the left and sit beside the
+                            // Disable DeX group, which is what makes them read as
+                            // belonging to it. Leftover space goes on the right.
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                disableDexButton()
+                                Spacer(Modifier.height(4.dp))
+                                disableDexHint()
+                            }
+                            Spacer(Modifier.width(DEX_COLUMN_GAP))
+                            // Message ABOVE its button (SH), mirroring the toggle
+                            // column opposite. Button stays centred under the text.
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    // SHORTENED for this layout. The full sentence
+                                    // needs ~240dp and this column has far less; with
+                                    // a greyed "Disable DeX" alongside and the setup
+                                    // button directly below, "to read or disable DeX"
+                                    // is obvious from context. The STACKED fallback
+                                    // keeps the full wording, where there is room.
+                                    "Needs Shizuku or root.",
+                                    color = AbOnSurfaceMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                setupButtons()
                             }
                         }
-                        AccessMode.ROOT -> {
-                            DexSetupButton("Request Root") {
-                                rootRequested = true
-                                scope.launch {
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                        runCatching { app.root.refresh() }
-                                    }
-                                    dexRefresh++
-                                }
-                            }
-                        }
-                        else -> {
-                            val shizukuAuth = shizukuStatus == ShizukuManager.Status.NEEDS_PERMISSION
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                DexSetupButton(
-                                    if (shizukuAuth) "Authorize Shizuku" else "Open Shizuku",
-                                    Modifier.weight(1f),
-                                ) {
-                                    if (shizukuAuth) {
-                                        app.shizuku.requestPermission()
-                                        scope.launch {
-                                            kotlinx.coroutines.delay(800)
-                                            app.shizuku.refresh()
-                                            dexRefresh++
-                                        }
-                                    } else {
-                                        openShizukuApp(context)
-                                    }
-                                }
-                                DexSetupButton("Request Root", Modifier.weight(1f)) {
-                                    rootRequested = true
-                                    scope.launch {
-                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                            runCatching { app.root.refresh() }
-                                        }
-                                        dexRefresh++
-                                    }
-                                }
-                            }
-                        }
+                    } else {
+                        // Two setup buttons: keep the original full-width stack,
+                        // and the full explanatory sentence, which has room here.
+                        disableDexButton()
+                        Spacer(Modifier.height(4.dp))
+                        disableDexHint()
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Needs Shizuku or root to read or disable DeX.",
+                            color = AbOnSurfaceMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        setupButtons()
+                    }
+                }
+
+                // DeX's own controls (Disable DeX, the Stop-DeX toggle, the
+                // Shizuku/Root setup buttons) are LEFT where they are. They sit
+                // mid-section with a toggle row after them, so folding them into
+                // a centred trailing zone would mean restructuring a working,
+                // shipped block for cosmetics. The zone is additive here.
+                //
+                // SKIPPED ENTIRELY when there is no reconnect lever: this zone's
+                // ONLY content is the reconnect action, so without it the divider
+                // would separate nothing from nothing - which is exactly what SH
+                // saw on a Samsung with no privileged backend. Every other
+                // section's zone still holds a launch button, so only this one
+                // can go empty. Consistent with the app's rule that a control
+                // appears only when it would actually do something.
+                if (reconnectMethod !=
+                    com.portalpad.app.service.DisplayReconnect.ReconnectMethod.NONE
+                ) {
+                // -4dp: ReconnectDisplayAction's text carries 4dp of touch
+                // padding, which already counts toward the gap above it.
+                DeviceActionZone(
+                    topGap = ACTION_ZONE_GAP - 4.dp,
+                    bottomGap = ACTION_ZONE_GAP - 10.dp,
+                ) {
+                        ReconnectDisplayAction(
+                            enabled = displayLinkPresent,
+                            method = reconnectMethod,
+                            onTap = onReconnectTap,
+                        )
                     }
                 }
             }
@@ -4381,38 +5059,522 @@ private fun DeviceTakeoverNote() {
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "XREAL Beam Pro:",
-                    color = Color(0xFFD98A8A),
+                    color = guidanceEnabled,
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Text(
-                    "My Glasses app \u2192 enable Default Air Casting \u2192 unplug and replug glasses if necessary.",
-                    color = Color(0xFFD98A8A),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Spacer(Modifier.height(4.dp))
-                DeviceLaunchButton("Open My Glasses", "com.xreal.evapro.nebula", context)
+                if (rootReady) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Default Air Casting",
+                                color = guidanceEnabled,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                when {
+                                    beamAirCastingBusy && beamAirCastingEnabled == null ->
+                                        "Checking..."
+                                    beamAirCastingBusy -> "Applying..."
+                                    beamAirCastingEnabled == true -> "On"
+                                    beamAirCastingEnabled == false -> "Off"
+                                    else -> "Couldn’t verify this My Glasses version"
+                                },
+                                color = AbOnSurfaceMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Switch(
+                            checked = beamAirCastingEnabled == true,
+                            enabled = beamAirCastingEnabled != null && !beamAirCastingBusy,
+                            onCheckedChange = onBeamAirCastingChanged,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = AbPrimary,
+                                checkedThumbColor = AbPrimaryBright,
+                                uncheckedTrackColor = AbSurfaceElevated,
+                                uncheckedThumbColor = AbOnSurfaceDim,
+                            ),
+                        )
+                    }
+                    Text(
+                        "After changing this, unplug and replug your glasses.",
+                        color = if (beamAirCastingChanged) AbPrimaryBright else AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    if (!beamAirCastingBusy && beamAirCastingEnabled == null) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            SetupActionButton("Open Air Casting settings") {
+                                if (!XrealBeamProSettings.openAirCastingSettings(context)) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Couldn’t open My Glasses settings",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                } else {
+                    Text(
+                        "Enable Default Air Casting in My Glasses, then unplug and replug your glasses.",
+                        color = AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    // Shizuku cannot write the protected Beam Pro property.
+                    // Use an honest action-specific fallback instead of a
+                    // switch that only looks automatic.
+                    DeviceActionZone(
+                        showDivider = false,
+                        topGap = ACTION_ZONE_GAP,
+                        bottomGap = ACTION_ZONE_GAP - 10.dp,
+                    ) {
+                        SetupActionButton("Open Air Casting settings") {
+                            if (!XrealBeamProSettings.openAirCastingSettings(context)) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Couldn’t open My Glasses settings",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }
+                }
             }
 
             if (hasMotoConnect) {
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "Motorola Smart Connect:",
-                    color = Color(0xFFD98A8A),
+                    color = guidanceEnabled,
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
                     "How to disable Smart Connect (video)",
                     color = AbPrimaryBright,
+                    // Underlined: these leave the app for a web page and had no
+                    // affordance beyond colour. The in-app "Tap to reconnect
+                    // display" is deliberately NOT underlined - it says "Tap
+                    // to" already, and underline conventionally means "opens a
+                    // page", which it does not.
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { openUrl(context, "https://www.youtube.com/watch?v=yIoSGFFuih4") }
                         .padding(vertical = 4.dp),
                 )
+                // No divider here (SH): these sections are a heading, one
+                // line of guidance and a single launch button - a rule would
+                // be separating almost nothing. The zone still centres them.
+                // -4dp: the video link above carries its own 4dp of vertical
+                // padding. Identical STRUCTURE to Beam Pro does not give
+                // identical spacing, because that section's middle line is
+                // plain text and this one's is a padded link.
+                DeviceActionZone(
+                    showDivider = false,
+                    topGap = ACTION_ZONE_GAP - 4.dp,
+                    bottomGap = ACTION_ZONE_GAP - 10.dp,
+                ) {
+                    DeviceLaunchButton("Open Smart Connect", "com.motorola.mobiledesktop", context)
+                    Spacer(Modifier.height(8.dp))
+                    ReconnectDisplayAction(
+                        enabled = displayLinkPresent,
+                        method = reconnectMethod,
+                        onTap = onReconnectTap,
+                    )
+                }
+            }
+
+            if (isPixel) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Google Pixel:",
+                    color = guidanceEnabled,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "PortalPad requires a separate display; Mirror isn’t supported. " +
+                        when (pixelConnectionPreference) {
+                            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_SEPARATE ->
+                                "Your phone will use this as a separate display when it reconnects."
+                            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_MIRROR ->
+                                "Your phone is currently set to Mirror; choose an option below."
+                            com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_ASK ->
+                                "Your phone will ask how to use this display when it reconnects."
+                            else ->
+                                "Choose what your phone should do when it reconnects."
+                        },
+                    color = AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+
+                Spacer(Modifier.height(10.dp))
+                // One explicit width shared by the closed control and its popup
+                // keeps their edges aligned. 300dp leaves room for the longer
+                // "(recommended)" option without crowding the card.
+                val pixelConnectionMenuWidth = 300.dp
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        "When this display reconnects",
+                        color = guidanceEnabled,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box {
+                        OutlinedButton(
+                            onClick = { pixelPreferenceExpanded = true },
+                            enabled = pixelPreferenceEnabled,
+                            modifier = Modifier.width(pixelConnectionMenuWidth),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = guidanceEnabled,
+                                disabledContentColor = guidanceDisabled,
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (pixelPreferenceEnabled) AbPrimary.copy(alpha = 0.65f)
+                                else AbOnSurfaceDim.copy(alpha = 0.35f),
+                            ),
+                        ) {
+                            Text(
+                                when (pixelConnectionPreference) {
+                                    com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_SEPARATE ->
+                                        "Use as separate display"
+                                    com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_MIRROR ->
+                                        "Mirror (unsupported)"
+                                    else ->
+                                        "Show connection dialog"
+                                },
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                Icons.Default.ArrowDropDown,
+                                contentDescription = null,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = pixelPreferenceExpanded,
+                            onDismissRequest = { pixelPreferenceExpanded = false },
+                            modifier = Modifier
+                                .width(pixelConnectionMenuWidth)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(AbSurfaceElevated)
+                                .border(
+                                    1.dp,
+                                    AbPrimary.copy(alpha = 0.45f),
+                                    RoundedCornerShape(12.dp),
+                                ),
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        androidx.compose.ui.text.buildAnnotatedString {
+                                            append("Show connection dialog ")
+                                            withStyle(
+                                                androidx.compose.ui.text.SpanStyle(
+                                                    color = AbOnSurfaceMuted,
+                                                ),
+                                            ) {
+                                                append("(default)")
+                                            }
+                                        },
+                                        color = guidanceEnabled,
+                                    )
+                                },
+                                onClick = {
+                                    onPixelPreferenceSelected(
+                                        com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_ASK,
+                                    )
+                                },
+                            )
+                            // A short inset hairline, vertically centred in an
+                            // equal-height gap, separates choices without making
+                            // the popup feel like two unrelated cards.
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(17.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 20.dp),
+                                    thickness = 1.dp,
+                                    color = AbOnSurfaceDim.copy(alpha = 0.28f),
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        androidx.compose.ui.text.buildAnnotatedString {
+                                            append("Use as separate display ")
+                                            withStyle(
+                                                androidx.compose.ui.text.SpanStyle(
+                                                    color = AbPrimaryBright.copy(alpha = 0.82f),
+                                                ),
+                                            ) {
+                                                append("(recommended)")
+                                            }
+                                        },
+                                        color = guidanceEnabled,
+                                    )
+                                },
+                                onClick = {
+                                    onPixelPreferenceSelected(
+                                        com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_SEPARATE,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    pixelPreferenceHelper?.let { helper ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            helper,
+                            color = AbOnSurfaceMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
+                    }
+                }
+
+                // When Android itself is set to use a separate display, there
+                // is no connection dialog to answer. Preserve the saved auto-
+                // answer preference but hide its control until Ask is selected.
+                if (pixelConnectionPreference !=
+                    com.portalpad.app.service.BoundShellBackend.DISPLAY_PREF_SEPARATE
+                ) {
+                    Spacer(Modifier.height(8.dp))
+                    if (a11yEnabled) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Choose Desktop automatically",
+                                    color = guidanceEnabled,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    "PortalPad answers that question for you.",
+                                    color = AbOnSurfaceMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            Switch(
+                                checked = autoDesktopLocal,
+                                onCheckedChange = { v ->
+                                    autoDesktopLocal = v
+                                    scope.launch {
+                                        app.prefs.setBool(
+                                            PreferencesRepository.Keys.AUTO_DESKTOP_ON_CONNECT, v,
+                                        )
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = AbPrimary,
+                                    checkedThumbColor = AbPrimaryBright,
+                                    uncheckedTrackColor = AbSurfaceElevated,
+                                    uncheckedThumbColor = AbOnSurfaceDim,
+                                ),
+                            )
+                        }
+                    } else {
+                        // A default-ON switch that cannot act is worse than one
+                        // the user turned on themselves, so show the fix instead
+                        // of an inert toggle.
+                        Text(
+                            "Turn on the PortalPad accessibility service and PortalPad " +
+                                "can answer that question for you.",
+                            color = AbOnSurfaceMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        SetupActionButton("Open Accessibility") {
+                            openSystemSettingsWithExitPill(
+                                context,
+                                android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // SHIZUKU IS THE SELECTED MODE BUT IS NOT INSTALLED.
+            // Shown for EVERY device, not inside a device section: it is a
+            // prerequisite, not device-specific guidance. Gated on the mode
+            // actually being Shizuku - a root user, or someone who has not chosen
+            // a mode, does not need to be told this.
+            // Reuses OpenInRow + gitHubDest, the same component the Resources page
+            // and the existing not-installed dialogs use, so they all look alike.
+            if (accessMode == AccessMode.SHIZUKU && !shizukuInstalled) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Shizuku is not installed:",
+                    color = guidanceEnabled,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Your access mode is set to Shizuku, but it is not on this " +
+                        "phone. Install the recommended build to continue.",
+                    color = AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Spacer(Modifier.height(4.dp))
-                DeviceLaunchButton("Open Smart Connect", "com.motorola.mobiledesktop", context)
+                // centered = true, an option OpenInRow already had. Only the
+                // ACTION centres; the heading and body above stay left, matching
+                // every device section in this box (left heading, left
+                // description, centred action group).
+                com.portalpad.app.ui.common.OpenInRow(
+                    destinations = listOf(
+                        com.portalpad.app.ui.common.gitHubDest {
+                            openUrl(context, com.portalpad.app.ui.common.SHIZUKU_BUILD_URL)
+                        },
+                    ),
+                    centered = true,
+                )
+            }
+
+            // ROOT MODE SELECTED BUT ROOT IS NOT AVAILABLE.
+            // Same shape and placement as the Shizuku notice above: global, not
+            // inside a device section, because Root mode is not device-specific.
+            // Only one of the two can ever show, since accessMode is one value.
+            //
+            // WITHOUT THIS the user is simply stuck: "Request Root" runs `su`,
+            // finds nothing and silently does nothing - the same dead-action shape
+            // as the Shizuku launch bug.
+            //
+            // The copy covers BOTH failure modes (root manager present but not
+            // granted / no root at all) because they cannot be told apart
+            // reliably - Magisk, KernelSU and APatch are all different packages.
+            //
+            // "erases the phone" is the OUTCOME; the mechanism (unlocking the
+            // bootloader) is deliberately left out per the copy conventions, and
+            // it is shorter.
+            //
+            // TWO SENTENCES, TWO Text()s, because SH wants the consequence on its
+            // OWN line rather than trailing the instruction - as one paragraph it
+            // wrapped and orphaned the last word. Each half must therefore fit a
+            // single line on its own: the box gives ~72 characters at bodySmall.
+            // The instruction is 45 characters, the Samsung warning is 63, and
+            // the non-Samsung warning is 60. Anything longer wraps and undoes the
+            // point, so measure before adding a word here.
+            //
+            // The Knox half is Samsung-only because it is a different KIND of
+            // consequence: an irreversible hardware fuse, not a setting. Do not
+            // drop it to save space - this notice can appear on devices whose
+            // bootloader cannot be unlocked at all (US Snapdragon Galaxy models
+            // such as SM-S921U), where following the Magisk link cannot succeed
+            // but the Knox damage would still be permanent if it did.
+            if (accessMode == AccessMode.ROOT && !rootReady) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Root is not set up:",
+                    color = guidanceEnabled,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Grant root to PortalPad in your root manager.",
+                    color = AbOnSurfaceMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (isSamsung) {
+                    // "Samsung Knox" is an INLINE link, so the sentence stays one
+                    // line and still explains itself: the earlier wording spelled
+                    // the loss out ("Samsung Pay and Secure Folder") and did not
+                    // fit. Compose here is 1.6 (bom 2024.06.00), which predates
+                    // LinkAnnotation/withLink, so this is the ClickableText +
+                    // string-annotation pattern UpdateActivity's markdown renderer
+                    // already uses. Built OUTSIDE the composable call so onClick
+                    // resolves offsets against the same instance it is showing.
+                    val knoxWarning = androidx.compose.ui.text.buildAnnotatedString {
+                        append("Setting it up erases the phone and trips ")
+                        pushStringAnnotation("URL", KNOX_URL)
+                        withStyle(
+                            androidx.compose.ui.text.SpanStyle(
+                                color = AbPrimaryBright,
+                                textDecoration = androidx.compose.ui.text.style
+                                    .TextDecoration.Underline,
+                            ),
+                        ) {
+                            append("Samsung Knox")
+                        }
+                        pop()
+                        append(" for good.")
+                    }
+                    androidx.compose.foundation.text.ClickableText(
+                        text = knoxWarning,
+                        // ClickableText takes no color parameter - the muted body
+                        // colour has to ride in on the style, or the text renders
+                        // black and the notice looks broken in dark mode.
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = AbOnSurfaceMuted,
+                        ),
+                        onClick = { offset ->
+                            knoxWarning
+                                .getStringAnnotations("URL", offset, offset)
+                                .firstOrNull()
+                                ?.let { openUrl(context, it.item) }
+                        },
+                    )
+                } else {
+                    Text(
+                        "Rooting erases the phone; Google Play or DRM may need fixes.",
+                        color = AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                // A TEXT LINK, not the OpenInRow chip the Shizuku notice uses.
+                // The chip means "download this app and you are done" - true for
+                // Shizuku, false for Magisk, where installing it is one step of a
+                // process that starts by erasing the phone. Different kind of
+                // action, different affordance; the two notices never show at the
+                // same time, so they do not need to match.
+                // Underlined like the other external links in this box, and
+                // centred because only the ACTION centres here.
+                // The generic URL is the Magisk repo, not a step-by-step guide,
+                // so its label avoids "How to ...". Beam Pro and Pixel each have
+                // a verified device-specific walkthrough and can accurately use
+                // that wording.
+                val rootSetupLabel = when {
+                    hasXrealGlasses -> "How to root XREAL Beam Pro"
+                    isPixel -> "How to root Google Pixel devices"
+                    else -> "Set up root with Magisk"
+                }
+                val rootSetupUrl = when {
+                    hasXrealGlasses -> BEAM_PRO_ROOT_URL
+                    isPixel -> PIXEL_ROOT_URL
+                    else -> MAGISK_URL
+                }
+                Text(
+                    rootSetupLabel,
+                    color = AbPrimaryBright,
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .clickable { openUrl(context, rootSetupUrl) }
+                        .padding(vertical = 4.dp),
+                )
             }
         }
     }
@@ -4472,6 +5634,78 @@ private fun DeviceLaunchButton(label: String, pkg: String, context: android.cont
     }
 }
 
+/** Same visual as [DexSetupButton] under a non-DeX-specific name, plus a real
+ *  disabled state. Disabled words use the full tertiary token so they remain
+ *  readable; only the outline gets additional transparency. */
+@Composable
+private fun SetupActionButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val textTint = if (enabled) AbPrimaryBright else AbOnSurfaceDim
+    val borderTint =
+        if (enabled) AbPrimaryBright else AbOnSurfaceDim.copy(alpha = 0.45f)
+    Box(
+        modifier
+            .clip(RoundedCornerShape(8.dp))
+            .border(1.dp, borderTint, RoundedCornerShape(8.dp))
+            .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Text(
+            label,
+            color = textTint,
+            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+/**
+ * Opens a system settings screen the way the device-app buttons do: pinned to
+ * the PHONE, with the shared centered "Tap to exit" pill so the user can get
+ * back to PortalPad in one tap.
+ *
+ * Copied from [DeviceLaunchButton], which carries the reasoning: the pill is
+ * shown SERVICE-INDEPENDENTLY because these buttons are used during setup,
+ * before the foreground service runs, and exiting returns to PortalPad WITHOUT
+ * closing the settings screen, since the user may be mid-configuration.
+ * Pinning to display 0 keeps both the settings screen and the pill on the
+ * phone rather than letting either land on the external display.
+ */
+private fun openSystemSettingsWithExitPill(context: android.content.Context, action: String) {
+    runCatching {
+        val opts = android.app.ActivityOptions.makeBasic()
+            .setLaunchDisplayId(0)
+            .toBundle()
+        context.startActivity(
+            android.content.Intent(action)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            opts,
+        )
+        val appCtx = context.applicationContext
+        com.portalpad.app.presentation.PhoneExitBandsOverlay.showStandalone(
+            appCtx,
+            onExit = {
+                runCatching {
+                    val back = android.content.Intent(
+                        appCtx, com.portalpad.app.MainActivity::class.java,
+                    ).addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                            android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    )
+                    val backOpts = android.app.ActivityOptions.makeBasic()
+                        .setLaunchDisplayId(0).toBundle()
+                    appCtx.startActivity(back, backOpts)
+                }
+            },
+        )
+    }
+}
+
 @Composable
 private fun DexSetupButton(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
@@ -4491,16 +5725,68 @@ private fun DexSetupButton(label: String, modifier: Modifier = Modifier, onClick
     }
 }
 
-private fun openShizukuApp(context: android.content.Context) {
-    val launch = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-    if (launch != null) {
-        runCatching {
-            context.startActivity(
-                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }
-    }
-}
+/**
+ * Gap between the two columns of the DeX block (button+hint | switch+label,
+ * and button+hint | message+setup button).
+ *
+ * ONE constant for BOTH rows: since they became structurally identical they
+ * were still on 12dp and 16dp, which is arbitrary and drifts.
+ *
+ * 12 -> 24 -> 32dp across three passes, each because SH wanted more air.
+ * **32dp is close to the practical ceiling.** The two columns are roughly
+ * 138dp ("Long-press to enable DeX.") + 165dp ("Stop DeX when PortalPad
+ * starts") = ~303dp of content in ~355dp of usable width, so 32dp leaves only
+ * ~10dp of margin either side. Push it further and the pair stops reading as
+ * CENTRED - it just spans the box - and the right label starts to wrap.
+ * If more separation is ever wanted, shorten one of the two strings rather
+ * than growing this number.
+ */
+private val DEX_COLUMN_GAP = 32.dp
+
+/**
+ * Magisk, the root manager PortalPad points at. Root is NOT required - it is an
+ * alternative to Shizuku for users who already have it - so this is only ever
+ * surfaced to someone who has deliberately chosen Root mode.
+ */
+private const val MAGISK_URL = "https://github.com/topjohnwu/Magisk"
+
+/**
+ * Device-specific Beam Pro root walkthrough. This is a real step-by-step guide,
+ * unlike [MAGISK_URL], so the Start-page link can accurately say "How to".
+ */
+private const val BEAM_PRO_ROOT_URL =
+    "https://xrealguide.wixsite.com/unofficial/how-to-root-xreal-beam-pro"
+
+/**
+ * Root walkthrough for Google Pixel devices. The same `isPixel` guidance gate
+ * that identifies the Pixel Start-page block selects this link.
+ */
+private const val PIXEL_ROOT_URL =
+    "https://github.com/awesome-android-root/awesome-android-root/blob/main/" +
+        "docs/rooting-guides/how-to-root-pixel-phone.md"
+
+/**
+ * What tripping Knox actually costs the user.
+ *
+ * WIKIPEDIA, NOT samsungknox.com, and the choice matters: Samsung's own page
+ * is an enterprise pitch for Knox as a platform and says nothing about the
+ * warranty fuse. The Wikipedia article has a dedicated e-Fuse section stating
+ * that tripping it "prevents some preinstalled apps from running, such as
+ * Secure Folder and Samsung Pay", that the Knox Workspace and any data in it
+ * become unreachable, and that clearing the fuse is only possible on some
+ * older Knox versions. That is the whole point of the link - do not
+ * "upgrade" it to the official site.
+ */
+private const val KNOX_URL = "https://en.wikipedia.org/wiki/Samsung_Knox"
+
+/**
+ * Thin delegate kept so the existing call sites here read unchanged. The real
+ * implementation, the package id and the build URL all live in
+ * [com.portalpad.app.ui.common.openShizukuOrInstall] - one copy, because three
+ * hand-written copies is how the dead-tap bug survived in two of them.
+ */
+private fun openShizukuApp(context: android.content.Context) =
+    com.portalpad.app.ui.common.openShizukuOrInstall(context)
 
 @Composable
 private fun StatusRow(label: String, value: String, ok: Boolean, compact: Boolean = false) {
@@ -6598,6 +7884,32 @@ private fun TuneValueField(
  * bottom (same position/style as the button-actions page's Back).
  */
 @Composable
+private fun rememberLiveExternalDisplayId(): Int? {
+    val context = LocalContext.current
+    var detectedId by remember { mutableStateOf<Int?>(null) }
+    DisposableEffect(context) {
+        val manager = context.getSystemService(android.content.Context.DISPLAY_SERVICE)
+            as android.hardware.display.DisplayManager
+        fun rescan() {
+            detectedId = runCatching {
+                manager.displays.firstOrNull {
+                    com.portalpad.app.DisplayUtil.isRealExternalDisplay(it)
+                }?.displayId
+            }.getOrNull()
+        }
+        rescan()
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = rescan()
+            override fun onDisplayRemoved(displayId: Int) = rescan()
+            override fun onDisplayChanged(displayId: Int) = rescan()
+        }
+        manager.registerDisplayListener(listener, null)
+        onDispose { manager.unregisterDisplayListener(listener) }
+    }
+    return detectedId
+}
+
+@Composable
 fun DisplaySubpage(onBack: () -> Unit) {
     val app = PortalPadApp.instance
     val scope = rememberCoroutineScope()
@@ -6608,10 +7920,12 @@ fun DisplaySubpage(onBack: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val externalDisplayId by app.externalDisplayId.collectAsState()
     val physicalExternalDisplayId by app.physicalExternalDisplayId.collectAsState()
+    val detectedDisplayId = rememberLiveExternalDisplayId()
+    val effectiveDisplayId =
+        physicalExternalDisplayId ?: externalDisplayId ?: detectedDisplayId
     // Detected external-display width (for the desktop/mobile DPI threshold hint).
-    val externalWidthPx = remember(externalDisplayId, physicalExternalDisplayId) {
-        val id = physicalExternalDisplayId ?: externalDisplayId
-        id?.let {
+    val externalWidthPx = remember(effectiveDisplayId) {
+        effectiveDisplayId?.let {
             val dm = context.getSystemService(android.content.Context.DISPLAY_SERVICE)
                 as android.hardware.display.DisplayManager
             dm.getDisplay(it)?.let { d ->
@@ -6644,7 +7958,7 @@ fun DisplaySubpage(onBack: () -> Unit) {
 
             SectionCard(title = "Display pipeline") {
                 val mirrorOn = app.prefs.panelSystemMirror.collectAsState(initial = false).value
-                val mirrorConnected = externalDisplayId != null || physicalExternalDisplayId != null
+                val mirrorConnected = effectiveDisplayId != null
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "System mirror (experimental)",
@@ -6688,13 +8002,13 @@ fun DisplaySubpage(onBack: () -> Unit) {
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
                 }
-                val connected = externalDisplayId != null || physicalExternalDisplayId != null
+                val connected = effectiveDisplayId != null
                 val dpiAlpha = if (connected) 1f else 0.4f
                 // Detected density of the external display — the Auto value and the
                 // manual-field starting value. 213 fallback if implausible.
-                val detectedDpi = remember(externalDisplayId, physicalExternalDisplayId) {
+                val detectedDpi = remember(effectiveDisplayId) {
                     runCatching {
-                        val id = physicalExternalDisplayId ?: externalDisplayId ?: return@runCatching 213
+                        val id = effectiveDisplayId ?: return@runCatching 213
                         val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
                         val d = dm.getDisplay(id) ?: return@runCatching 213
                         val m = android.util.DisplayMetrics().also { d.getRealMetrics(it) }
@@ -6844,7 +8158,7 @@ fun DisplaySubpage(onBack: () -> Unit) {
             // spike, screen size has a second engine there (compositor display
             // projection, DRM-safe) - the GL quad still serves the overlay path.
             SectionCard(title = "Screen size") {
-                val connected = externalDisplayId != null || physicalExternalDisplayId != null
+                val connected = effectiveDisplayId != null
                 val sizeAlpha = if (connected) 1f else 0.4f
                 val sizeValue = screenSizePct.toFloat().coerceIn(50f, 100f)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -6896,7 +8210,7 @@ fun DisplaySubpage(onBack: () -> Unit) {
                 val activeIface by app.prefs.activeSideInterface
                     .collectAsState(initial = com.portalpad.app.data.SideInterface.TRACKPAD)
                 val si = sideCfg.forInterface(activeIface)
-                val connected = externalDisplayId != null || physicalExternalDisplayId != null
+                val connected = effectiveDisplayId != null
                 val ifaceName = when (activeIface) {
                     com.portalpad.app.data.SideInterface.AIR_MOUSE -> "Air Mouse"
                     com.portalpad.app.data.SideInterface.TRACKPAD -> "Trackpad"
@@ -8439,79 +9753,15 @@ private fun FolderWindowCustomizationPage(onBack: () -> Unit) {
 // ─────────────────────────── Tab 4: Display ───────────────────────────
 
 @Composable
-private fun DisplayTab() {
+private fun DisplayTab(onOpenDisplaySettings: () -> Unit) {
     val app = PortalPadApp.instance
     val prefs = app.prefs
     val scope = rememberCoroutineScope()
-    val dpi by prefs.displayDpi.collectAsState(initial = 0)
+    val serviceRunning by app.serviceRunning.collectAsState()
     val externalDisplayId by app.externalDisplayId.collectAsState()
-    val vdId by app.virtualDisplayIdFlow.collectAsState()
-    val shizukuStatus by app.shizuku.status.collectAsState()
-    val shizukuUserServiceReady by app.shizukuClickBackend.readyFlow.collectAsState()
-    val shizukuReady = shizukuStatus == ShizukuManager.Status.READY
-    val rootReady = app.root.isReady
-
-    // Auto-bind UserService if Shizuku is ready but not yet bound — so the
-    // trusted-VD wrap kicks in without the user having to visit System tab.
-    androidx.compose.runtime.LaunchedEffect(shizukuReady) {
-        if (shizukuReady && !app.shizukuClickBackend.isReady) {
-            app.shizukuClickBackend.bind()
-        }
-    }
-
-    // Proactively re-check Shizuku permission state whenever this tab is
-    // shown. On a fresh install the manager can sit in UNKNOWN / stale state
-    // until something calls checkSelfPermission — which made the access chip
-    // show an unhelpful "View in App" (Shizuku's own stale-state text)
-    // instead of a proper Authorize prompt. Refreshing on entry forces a
-    // correct READY / NEEDS_PERMISSION / NOT_RUNNING reading up front.
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        app.shizuku.refresh()
-        app.root.refresh()
-    }
-
-    // Resolve a friendly label for the current display, recomputed when id changes.
-    // Prefer the PHYSICAL external display id over the VD wrapper id — when we
-    // wrap the glasses in a trusted Virtual Display, externalDisplayId points
-    // to the VD (named "PortalPad Session"), which isn't useful to show. The
-    // physical display has the real hardware name (e.g. "XREAL One Pro").
     val context = LocalContext.current
     val physicalExternalDisplayId by app.physicalExternalDisplayId.collectAsState()
-
-    // Live external-display detection independent of the service, so Target
-    // display reflects plugged-in glasses even before the service starts (mirrors
-    // the Start tab's Status row). Holds the detected physical display's id.
-    var detectedDisplayId by remember { mutableStateOf<Int?>(null) }
-    DisposableEffect(Unit) {
-        val dm = context.getSystemService(android.content.Context.DISPLAY_SERVICE)
-            as android.hardware.display.DisplayManager
-        fun looksExternal(d: android.view.Display): Boolean {
-            if (d.displayId == android.view.Display.DEFAULT_DISPLAY) return false
-            if (d.name == "PortalPad Session") return false
-            val type = runCatching {
-                android.view.Display::class.java.getMethod("getType").invoke(d) as? Int
-            }.getOrNull()
-            if (type != null) return type == 2 || type == 4 // EXTERNAL or OVERLAY
-            val n = d.name.lowercase()
-            return !(n.contains("ghost") || n.contains("virtual") || n.contains("projection") ||
-                n.contains("componentinfo") || n.contains("scrcpy"))
-        }
-        fun rescan() {
-            detectedDisplayId = runCatching {
-                dm.displays.firstOrNull { looksExternal(it) }?.displayId
-            }.getOrNull()
-        }
-        rescan()
-        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = rescan()
-            override fun onDisplayRemoved(displayId: Int) = rescan()
-            override fun onDisplayChanged(displayId: Int) = rescan()
-        }
-        dm.registerDisplayListener(listener, null)
-        onDispose { dm.unregisterDisplayListener(listener) }
-    }
-    // Prefer the service's physical/external id; fall back to the live-detected
-    // display so the card populates pre-service.
+    val detectedDisplayId = rememberLiveExternalDisplayId()
     val labelDisplayId = physicalExternalDisplayId ?: externalDisplayId ?: detectedDisplayId
     val displayLabel = remember(labelDisplayId) {
         labelDisplayId?.let { id ->
@@ -8524,156 +9774,40 @@ private fun DisplayTab() {
             } else null
         }
     }
-    // Detected external-display width in px, used to compute where the
-    // desktop/mobile DPI boundary falls (it depends on resolution: the same
-    // DPI yields twice the dp-width on a 3840 ultrawide as on 1920). Null when
-    // no display is connected → we assume 1920 for the hint text.
-    val externalWidthPx = remember(labelDisplayId) {
-        labelDisplayId?.let { id ->
-            val dm = context.getSystemService(android.content.Context.DISPLAY_SERVICE)
-                as android.hardware.display.DisplayManager
-            dm.getDisplay(id)?.let { d ->
-                android.util.DisplayMetrics().also { d.getRealMetrics(it) }.widthPixels
-            }
-        }
-    }
 
     TabBody {
-        SectionCard(title = "Display pipeline") {
-            val mirrorOn = prefs.panelSystemMirror.collectAsState(initial = false).value
-            val mirrorConnected = externalDisplayId != null || physicalExternalDisplayId != null
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "System mirror (experimental)",
-                    color = AbOnSurface,
-                    modifier = Modifier.weight(1f).padding(end = 12.dp),
-                )
-                androidx.compose.material3.Switch(
-                    checked = mirrorOn,
-                    onCheckedChange = { scope.launch { prefs.setPanelSystemMirror(it) } },
-                )
-            }
-            MirrorStatusStrip(mirrorOn = mirrorOn, connected = mirrorConnected)
-            Text(
-                "Carries the external display's picture through the system compositor instead of an app-overlay window, so it no longer goes black when a USB or permission dialog appears, and some DRM video that otherwise wouldn't play — like Netflix or Prime Video — now does.",
-                color = AbOnSurfaceMuted,
-                style = MaterialTheme.typography.bodySmall,
+        SectionCard(title = "Connected external display") {
+            val displayConnected = labelDisplayId != null
+            val displaySettingsAvailable = serviceRunning && displayConnected
+            com.portalpad.app.ui.trackpad.DisplaySelectorPill(
+                label = displayLabel ?: "No display connected",
+                onClick = onOpenDisplaySettings,
+                enabled = displaySettingsAvailable,
             )
+            val statusMessage = when {
+                !serviceRunning && !displayConnected ->
+                    "Start the PortalPad service and connect an external display to access display settings."
+                serviceRunning && !displayConnected ->
+                    "Connect an external display to access display settings."
+                !serviceRunning ->
+                    "Start the PortalPad service to apply display changes live."
+                else ->
+                    "Tap the display above to open its settings."
+            }
+            var statusIsSingleLine by remember(statusMessage) { mutableStateOf(true) }
             Text(
-                "Trade-off: color tuning, screen size, Side Mode and the performance overlay's FPS stats aren't available in this mode.\nTurn OFF for full color and all display controls.",
-                color = AbOnSurfaceDim,
+                statusMessage,
+                color = if (displaySettingsAvailable) {
+                    AbSuccess.copy(alpha = 0.88f)
+                } else {
+                    AbOnSurfaceMuted
+                },
                 style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        SectionCard(title = "Target display") {
-            OutlinedCard(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.outlinedCardColors(containerColor = Color.Transparent),
-                border = BorderStroke(1.dp, AbOnSurfaceDim),
-            ) {
-                Column(Modifier.padding(12.dp)) {
-                    Text(
-                        if (displayLabel != null) "Connected" else "Status",
-                        color = AbOnSurfaceMuted, style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        displayLabel ?: "No external display detected",
-                        color = if (displayLabel != null) AbSuccess else AbOnSurface,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (displayLabel != null) FontWeight.SemiBold else FontWeight.Normal,
-                    )
-                    // Wrap status — was previously in a separate "External
-                    // display" card under System tab; consolidated here so
-                    // all display info lives in one place.
-                    val wrapStatus = when {
-                        externalDisplayId == null -> null
-                        !shizukuReady && !rootReady -> "No trusted-VD wrap — needs Root or Shizuku"
-                        !shizukuUserServiceReady && !app.rootClickBackend.isReady -> "Connecting to privileged service…"
-                        vdId != null -> "Wrapped in trusted virtual display id=$vdId"
-                        else -> "Wrap pending — VD not yet created"
-                    }
-                    wrapStatus?.let {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            it,
-                            color = if (vdId != null) AbSuccess else AbOnSurfaceMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-            // Detected density of the external display (Auto value + manual-field
-            // starting value); 213 fallback if implausible.
-            val detectedDpi = remember(labelDisplayId) {
-                runCatching {
-                    val id = labelDisplayId ?: return@runCatching 213
-                    val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
-                    val d = dm.getDisplay(id) ?: return@runCatching 213
-                    val m = android.util.DisplayMetrics().also { d.getRealMetrics(it) }
-                    m.densityDpi.takeIf { it in 120..480 } ?: 213
-                }.getOrDefault(213)
-            }
-            val dpiConnected = externalDisplayId != null || physicalExternalDisplayId != null || vdId != null
-            val dpiAlpha = if (dpiConnected) 1f else 0.4f
-            val sliderValue = (if (dpi == 0) detectedDpi else dpi).toFloat().coerceIn(100f, 640f)
-            var dpiText by remember(dpi, detectedDpi, dpiConnected) {
-                mutableStateOf(
-                    when {
-                        dpi != 0 -> dpi.toString()
-                        dpiConnected -> detectedDpi.toString()
-                        else -> "Auto"
-                    }
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (dpi == 0) "Display DPI (Auto):" else "Display DPI:",
-                    color = AbOnSurfaceMuted.copy(alpha = dpiAlpha),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.width(8.dp))
-                CompactDpiField(value = dpiText, enabled = dpiConnected) { raw ->
-                    val digits = raw.filter { it.isDigit() }.take(3)
-                    dpiText = digits
-                    digits.toIntOrNull()?.let { v ->
-                        if (v in 80..640) scope.launch { prefs.setDisplayDpi(v) }
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "Reset to Auto",
-                    color = AbAccent.copy(alpha = dpiAlpha),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = dpiConnected) { scope.launch { prefs.setDisplayDpi(0) } }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-            Text(
-                if (dpiConnected) "Auto uses the display's detected density ($detectedDpi)."
-                else "Connect a display to adjust.",
-                color = AbOnSurfaceMuted.copy(alpha = dpiAlpha),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(4.dp))
-            Slider(
-                value = sliderValue,
-                onValueChange = { scope.launch { prefs.setDisplayDpi(it.toInt()) } },
-                valueRange = 100f..640f,
-                enabled = dpiConnected,
-                colors = sliderColors(),
-            )
-            val widthForCalc = externalWidthPx ?: 1920
-            val thresholdDpi = ((widthForCalc / 1280f) * 160f).toInt().coerceIn(161, 639)
-            Text(
-                "Controls UI scale on the external display (not the dock or top bar).\n" +
-                    "Adjusts live as you change it — you may need to reopen an app to see it fully update. Saves automatically.\n" +
-                    "\n" +
-                    "• Lower DPI (100 - $thresholdDpi) = bigger desktop-style layouts (Chrome shows a tab strip).\n" +
-                    "• Higher DPI (${thresholdDpi + 1} - 640) = mobile-style apps with smaller UI.\n",
-                color = AbOnSurfaceMuted.copy(alpha = dpiAlpha),
-                style = MaterialTheme.typography.bodySmall,
+                textAlign = if (statusIsSingleLine) TextAlign.Center else TextAlign.Start,
+                onTextLayout = { result ->
+                    statusIsSingleLine = result.lineCount == 1
+                },
+                modifier = Modifier.fillMaxWidth(),
             )
         }
         SectionCard(title = "Lock screen") {

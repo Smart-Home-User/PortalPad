@@ -119,6 +119,12 @@ class ShizukuClickBackend(private val context: Context) : BoundShellBackend {
     override fun isImeShown(): Boolean = svcCall { it.isImeShown() }
     override fun setShouldShowSystemDecors(displayId: Int, enabled: Boolean): Boolean =
         svcCall { it.setShouldShowSystemDecors(displayId, enabled) }
+    override fun getExternalDisplayConnectionPreference(): Int =
+        svcCall(BoundShellBackend.DISPLAY_PREF_UNSUPPORTED) {
+            it.getExternalDisplayConnectionPreference()
+        }
+    override fun setExternalDisplayConnectionPreference(preference: Int): Boolean =
+        svcCall { it.setExternalDisplayConnectionPreference(preference) }
 
     // ─── virtual display + mirror ──────────────────────────────────
 

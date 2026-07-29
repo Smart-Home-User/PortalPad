@@ -31,6 +31,7 @@ class WallpaperActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         instance = this
+        val app = applicationContext as PortalPadApp
         // Safety guard: this backdrop is only meant for the EXTERNAL display.
         // If Android ever relocates it to the phone's default display (e.g. when
         // the glasses disconnect and the system migrates the orphaned task), it
@@ -50,7 +51,6 @@ class WallpaperActivity : ComponentActivity() {
                 android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
             )
         }
-        val app = applicationContext as PortalPadApp
         // Read the selected wallpaper + custom path SYNCHRONOUSLY up front so the
         // very first composition already knows what to draw. Without this, the two
         // prefs flows resolve independently and there's a startup window where
@@ -190,5 +190,6 @@ class WallpaperActivity : ComponentActivity() {
             instance?.let { act -> act.runOnUiThread { runCatching { act.finish() } } }
             instance = null
         }
+
     }
 }

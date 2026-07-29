@@ -79,6 +79,15 @@ class TopWindowBarOverlay(
     // Proxy outline shown during a Move/Resize grab.
     private var proxy: View? = null
     private var proxyParams: WindowManager.LayoutParams? = null
+    // Compatibility resize preview used by devices whose native freeform edge
+    // drag is unsafe or unsupported. Unlike the top-bar click-to-grab proxy,
+    // this follows a held edge drag and is committed by InputInjector on lift.
+    private var compatibilityResizeProxy: View? = null
+    private var compatibilityResizeParams: WindowManager.LayoutParams? = null
+    private var pendingCompatibilityResizeHide: Runnable? = null
+    private val compatibilityResizeLock = Any()
+    private var pendingCompatibilityResizeBounds: WindowBounds? = null
+    private var compatibilityResizeUpdatePosted = false
 
     private var scope: CoroutineScope? = null
     private var revealJob: Job? = null
@@ -97,6 +106,16 @@ class TopWindowBarOverlay(
     // the reveal band at least once — otherwise a lingering cursor would
     // instantly re-show the bar and it would never stay hidden.
     @Volatile private var suppressRevealUntilExit = false
+    private enum class TopInteractionOwner { NONE, PORTALPAD, NATIVE_CAPTION }
+    /**
+     * First surface entered at the top keeps ownership until the pointer moves
+     * below the whole top interaction area. This prevents PortalPad and Android
+     * caption chrome from repeatedly hiding each other while the user aims.
+     */
+    @Volatile private var topInteractionOwner = TopInteractionOwner.NONE
+    // Layout actions move caption chrome underneath the cursor. Keep the bar
+    // hidden until one deliberate exit so those fresh captions cannot re-open it.
+    @Volatile private var layoutActionYieldUntilExit = false
     private var cursorJob: Job? = null
     private var clickJob: Job? = null
     private var hoverJob: Job? = null
@@ -112,6 +131,31 @@ class TopWindowBarOverlay(
          *  tracked id or flagged package). Mirrors hasMaximized's philosophy:
          *  a control lights only when it would actually do something. */
         val maximizable: Int,
+        /**
+         * A `caption_handle` node exists on the external display right now, so
+         * there is genuinely a caption to collapse or expand.
+         *
+         * REPLACES `count >= 1` for the caption button, same philosophy as
+         * maximizable: not every device HAS an Android caption bar. Pixel
+         * freeform windows render completely bare (confirmed on device;
+         * `dumpsys window` returns zero caption matches), so the toggle there
+         * was a control for something that does not exist.
+         *
+         * DELIBERATELY REACTIVE, NOT A REMEMBERED DEVICE FACT. SH spotted the
+         * flaw in caching it: a FULLSCREEN window has no caption even on a
+         * device that supports them, so a probe taken at the wrong moment would
+         * conclude "this device has no caption bar" and permanently hide a
+         * working control on the S24. Asking "is there a caption to act on RIGHT
+         * NOW" is always answerable and self-corrects the moment a freeform
+         * window opens. Both reasons for absence - device lacks captions, or
+         * this window is fullscreen - imply the same correct action: dim the
+         * caption action and explain why it is unavailable when selected.
+         *
+         * Note a MAXIMIZED desktop window still exposes a handle (the collapsed
+         * mini pill is itself a caption_handle node, see [CaptionHandle]), so
+         * the button stays lit there; only genuinely immersive windows dim it.
+         */
+        val hasCaption: Boolean,
     )
     private var lastWinState: WinState? = null
     private var controlAvailability: List<Pair<TextView, (WinState) -> Boolean>> = emptyList()
@@ -297,7 +341,7 @@ class TopWindowBarOverlay(
                 com.portalpad.app.R.drawable.ic_window_titlebar,
                 "Show or hide window title bar",
             ) {  // ▭ — collapse the window top bar to a slim handle (or expand back)
-                requireWindows(1, "No windows") { toggleWindowTopBar() }
+                requestWindowTopBarAction()
             }
             captionButton = btnCaptionHandle
             val btnArrange = controlButton("\u2637", "Arrange evenly") { // ☷ (even columns)
@@ -321,7 +365,9 @@ class TopWindowBarOverlay(
                 // the button stayed bright while doing nothing (SH field report).
                 btnMaximize to { st: WinState -> st.maximizable >= 1 },
                 btnRestoreFreeform to { st: WinState -> st.hasMaximized },
-                btnCaptionHandle to { st: WinState -> st.count >= 1 },
+                // hasCaption, not count: a window being open does not mean it
+                // HAS a caption to toggle (see WinState.hasCaption).
+                btnCaptionHandle to { st: WinState -> st.hasCaption },
                 btnArrange to { st: WinState -> st.count >= 2 },
                 btnArrangeOrder to { st: WinState -> st.count >= 2 },
                 btnStack to { st: WinState -> st.count >= 2 },
@@ -345,6 +391,12 @@ class TopWindowBarOverlay(
                 listOf(btnClose),
             )
         } else {
+            val btnGestureControls = iconControlButton(
+                com.portalpad.app.R.drawable.ic_gesture_controls,
+                "Open Gesture controls on phone",
+            ) {
+                launchGestureControlsOnPhone()
+            }
             val btnBack = controlButton("\u2190", "Back") {           // ←
                 injector.backGuarded()
             }
@@ -368,6 +420,7 @@ class TopWindowBarOverlay(
             // only exist in desktop mode.
             listOf(
                 listOf(modeSwitchButton()),
+                listOf(btnGestureControls),
                 listOf(btnBack, btnHome),
                 listOf(btnClose),
             )
@@ -509,7 +562,16 @@ class TopWindowBarOverlay(
         // cursor moves well below the bar's actual height. While a grab is in
         // progress we keep the bar shown.
         revealJob = s.launch {
-            injector.cursorPosition.collect { (x, y) ->
+            kotlinx.coroutines.flow.combine(
+                injector.cursorPosition,
+                injector.cursorOverNativeCaptionHandle,
+                injector.nativeCaptionDragActive,
+            ) { position, overNativeCaption, nativeCaptionDrag ->
+                Triple(position, overNativeCaption, nativeCaptionDrag)
+            }.collect { (position, overNativeCaption, nativeCaptionDrag) ->
+                val (x, y) = position
+                val nativeCaptionAtPoint =
+                    overNativeCaption || injector.isNativeCaptionHandleAt(x, y)
                 // DIAG-REVEAL: the reveal path had NO logging, so a "bar won't
                 // activate" report couldn't be discriminated (stuck overlay
                 // flag? suppress latch? dead collector? config?). One throttled
@@ -527,13 +589,15 @@ class TopWindowBarOverlay(
                 // bar is unreachable beneath the scrim, so suppress reveal (and
                 // hide if already shown). Returns to normal on layer dismissal.
                 if (com.portalpad.app.PortalPadApp.instance.widgetOverlayOpen.value) {
+                    topInteractionOwner = TopInteractionOwner.NONE
                     if (shown && mode == Mode.IDLE) setShown(false)
                     return@collect
                 }
-                if (mode != Mode.IDLE) { if (!shown) setShown(true); return@collect }
-                // autoHideAfterSec == 0 = always visible (truly pinned, matching the
-                // dock): keep it shown and skip all reveal/hide logic.
-                if (topBarCfg.autoHideAfterSec <= 0) { if (!shown) setShown(true); return@collect }
+                if (mode != Mode.IDLE) {
+                    topInteractionOwner = TopInteractionOwner.PORTALPAD
+                    if (!shown) setShown(true)
+                    return@collect
+                }
                 // Reveal zone: a band of the configured width, positioned to match
                 // the bar (left/center/right), and a configured top-edge height.
                 val zoneH = topBarCfg.revealZoneHeightPx.coerceIn(2, 200).toFloat()
@@ -544,6 +608,57 @@ class TopWindowBarOverlay(
                     else -> (displayW - band) / 2f
                 }
                 val inBand = x >= xLo && x <= xLo + band
+                val exitY = topInteractionExitY(zoneH)
+
+                // A drag already in progress is conclusive Android intent and
+                // overrides any earlier PortalPad hover ownership.
+                if (nativeCaptionDrag) {
+                    topInteractionOwner = TopInteractionOwner.NATIVE_CAPTION
+                }
+
+                // Ownership is released only below the whole bar/caption area,
+                // never by a sideways move across overlapping controls.
+                if (y > exitY && !nativeCaptionDrag) {
+                    topInteractionOwner = TopInteractionOwner.NONE
+                    layoutActionYieldUntilExit = false
+                }
+
+                // Arrange/stack actions dismiss the bar before moving windows.
+                // Freshly moved captions cannot reveal it again until one exit.
+                if (layoutActionYieldUntilExit && y <= exitY) {
+                    suppressRevealUntilExit = true
+                    if (shown) setShown(false)
+                    return@collect
+                }
+
+                when (topInteractionOwner) {
+                    TopInteractionOwner.NATIVE_CAPTION -> {
+                        suppressRevealUntilExit = true
+                        if (shown) setShown(false)
+                        return@collect
+                    }
+                    TopInteractionOwner.PORTALPAD -> {
+                        if (y <= exitY) {
+                            if (!shown) setShown(true)
+                            return@collect
+                        }
+                    }
+                    TopInteractionOwner.NONE -> Unit
+                }
+
+                // With no owner, the surface entered first wins. Direct entry
+                // onto caption chrome keeps PortalPad hidden. Entry onto the bar
+                // elsewhere claims PortalPad, so crossing buttons and gaps does
+                // not let Android steal the interaction halfway through.
+                if (nativeCaptionAtPoint) {
+                    topInteractionOwner = TopInteractionOwner.NATIVE_CAPTION
+                    if (shown) setShown(false)
+                    return@collect
+                }
+                if (shown && cursorOverBarAt(x, y)) {
+                    topInteractionOwner = TopInteractionOwner.PORTALPAD
+                    return@collect
+                }
                 // Clear the post-timed-hide suppression once the cursor leaves
                 // the reveal zone in EITHER direction — horizontally out of the
                 // band, or vertically below the top strip. Previously this only
@@ -552,10 +667,16 @@ class TopWindowBarOverlay(
                 // bar refused to reveal until the cursor happened to drift
                 // sideways out of the band.
                 if (!inBand || y > zoneH) suppressRevealUntilExit = false
+                // autoHideAfterSec == 0 is normally pinned, but only after the
+                // native-caption handoff above has had first refusal.
+                if (topBarCfg.autoHideAfterSec <= 0) { if (!shown) setShown(true); return@collect }
                 // While previewing on the customization page, the bar is pinned
                 // shown — don't let the cursor-below rule hide it.
                 if (zonePreviewActive) { if (!shown) setShown(true); return@collect }
-                if (y <= zoneH && inBand && !shown && !suppressRevealUntilExit) setShown(true)
+                if (y <= zoneH && inBand && !shown && !suppressRevealUntilExit) {
+                    topInteractionOwner = TopInteractionOwner.PORTALPAD
+                    setShown(true)
+                }
                 // Timed hide (>0) is handled by scheduleAutoHide(); the
                 // reveal-on-top-edge above brings a timed-hidden bar back.
             }
@@ -598,6 +719,7 @@ class TopWindowBarOverlay(
                 val loc = IntArray(2)
                 var hit = false
                 for (b in controlButtons) {
+                    if (b.visibility != View.VISIBLE || !b.isEnabled) continue
                     b.getLocationOnScreen(loc)
                     val left = loc[0]; val top = loc[1]
                     val right = left + b.width; val bottom = top + b.height
@@ -623,6 +745,7 @@ class TopWindowBarOverlay(
                 val loc = IntArray(2)
                 var over: View? = null
                 for (b in controlButtons) {
+                    if (b.visibility != View.VISIBLE || !b.isEnabled) continue
                     b.getLocationOnScreen(loc)
                     if (x >= loc[0] && x <= loc[0] + b.width &&
                         y >= loc[1] && y <= loc[1] + b.height
@@ -801,10 +924,52 @@ class TopWindowBarOverlay(
         }.onFailure { Log.e(TAG, "manage-on-phone launch failed", it) }
     }
 
+    /**
+     * Theater-only shortcut that brings the phone to Remote > Gesture without
+     * changing the user's selected gesture preset. The live bridge handles an
+     * already-composed phone interface, while its pending flag carries the same
+     * request through a cold activity launch.
+     */
+    private fun launchGestureControlsOnPhone() {
+        val app = com.portalpad.app.PortalPadApp.instance
+        com.portalpad.app.TrackpadActivity.requestGestureControls()
+        runCatching {
+            val opts = android.app.ActivityOptions.makeBasic()
+                .setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY)
+            app.startActivity(
+                android.content.Intent(app, com.portalpad.app.TrackpadActivity::class.java)
+                    .putExtra(
+                        com.portalpad.app.TrackpadActivity.EXTRA_MODE,
+                        com.portalpad.app.TrackpadActivity.MODE_MEDIA,
+                    )
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                opts.toBundle(),
+            )
+            com.portalpad.app.presentation.GlassesToast.show(
+                app,
+                display,
+                "Gesture controls opened on phone",
+                2500L,
+            )
+            Log.d(TAG, "top-bar: opened Remote > Gesture on phone")
+        }.onFailure {
+            Log.e(TAG, "gesture-controls-on-phone launch failed", it)
+            runCatching {
+                com.portalpad.app.presentation.GlassesToast.show(
+                    app,
+                    display,
+                    "Could not open Gesture controls",
+                    2500L,
+                )
+            }
+        }
+    }
+
     /** Open the window-ordering screen on the phone (ArrangeWindowsActivity).
      *  The user orders the open windows, then they tile into even columns in
      *  that order — reuses the same resize/evenColumn path as "Arrange evenly". */
     private fun launchArrangeOnPhone() {
+        yieldForLayoutAction()
         val app = com.portalpad.app.PortalPadApp.instance
         runCatching {
             com.portalpad.app.presentation.GlassesToast.show(
@@ -1060,6 +1225,7 @@ class TopWindowBarOverlay(
                 // duration after the cursor LEAVES.
                 if (mode != Mode.IDLE || cursorOverBar()) continue
                 suppressRevealUntilExit = true
+                topInteractionOwner = TopInteractionOwner.NONE
                 setShown(false)
                 return@launch
             }
@@ -1069,15 +1235,57 @@ class TopWindowBarOverlay(
     /** Whether the injected cursor currently sits over the visible bar's
      *  on-screen rect (small grace margin so the very edge still counts). */
     private fun cursorOverBar(): Boolean = runCatching {
+        val (x, y) = injector.cursorPosition.value
+        cursorOverBarAt(x, y)
+    }.getOrDefault(false)
+
+    private fun cursorOverBarAt(x: Float, y: Float, pad: Float = 12f): Boolean = runCatching {
         val c = container ?: return@runCatching false
         if (c.visibility != View.VISIBLE || c.width == 0) return@runCatching false
         val loc = IntArray(2)
         c.getLocationOnScreen(loc)
-        val (x, y) = injector.cursorPosition.value
-        val pad = 12f
         x >= loc[0] - pad && x <= loc[0] + c.width + pad &&
-            y >= loc[1] - pad && y <= loc[1] + c.height + pad
+             y >= loc[1] - pad && y <= loc[1] + c.height + pad
     }.getOrDefault(false)
+
+    /** Bottom boundary that must be crossed to choose a different top surface. */
+    private fun topInteractionExitY(zoneH: Float): Float = runCatching {
+        val c = container ?: return@runCatching zoneH
+        val loc = IntArray(2)
+        c.getLocationOnScreen(loc)
+        maxOf(zoneH, loc[1] + c.height + 12f)
+    }.getOrDefault(zoneH)
+
+    /** Hide before a layout action moves fresh Android caption chrome under us. */
+    private fun yieldForLayoutAction() {
+        layoutActionYieldUntilExit = true
+        topInteractionOwner = TopInteractionOwner.NONE
+        suppressRevealUntilExit = true
+        if (shown) setShown(false)
+    }
+
+    /**
+     * True when [x], [y] lands on a visible top-bar control. InputInjector uses
+     * this before resolving the app window underneath, so a PortalPad button
+     * keeps the normal arrow cursor and can never become a caption drag zone.
+     */
+    fun isVisibleControlAt(x: Float, y: Float): Boolean = runCatching {
+        if (!shown) return@runCatching false
+        val loc = IntArray(2)
+        controlButtons.any { button ->
+            if (button.visibility != View.VISIBLE || !button.isEnabled) {
+                false
+            } else {
+                button.getLocationOnScreen(loc)
+                x >= loc[0] && x <= loc[0] + button.width &&
+                    y >= loc[1] && y <= loc[1] + button.height
+            }
+        }
+    }.getOrDefault(false)
+
+    /** True for the whole visible bar, including gaps between controls. */
+    fun isVisibleBarAt(x: Float, y: Float): Boolean =
+        shown && cursorOverBarAt(x, y, pad = 0f)
 
     /** Update the proxy outline as the cursor moves. MOVE translates the whole
      *  rect so its top-left follows the cursor; RESIZE holds the top-left and
@@ -1162,6 +1370,124 @@ class TopWindowBarOverlay(
         proxyParams = null
     }
 
+    /**
+     * Show a lightweight task-bounds preview for compatibility edge resizing.
+     *
+     * Some Android builds animate every programmatic `resizeTask` call as a
+     * separate window transition. Repeating those calls during a held drag
+     * produces ghosted surfaces and leaves the cursor ahead of the real edge.
+     * This overlay can move at input cadence without reconfiguring the app; the
+     * injector applies the real bounds once when the user releases.
+     */
+    fun showCompatibilityResizePreview(bounds: WindowBounds) {
+        uiHandler.post {
+            pendingCompatibilityResizeHide?.let { uiHandler.removeCallbacks(it) }
+            pendingCompatibilityResizeHide = null
+            if (compatibilityResizeProxy == null) {
+                val view = View(displayContext).apply {
+                    background = GradientDrawable().apply {
+                        setColor("#2427E0C0".toColorInt())
+                        setStroke((2 * density).toInt().coerceAtLeast(2), "#E627E0C0".toColorInt())
+                        cornerRadius = 10f * density
+                    }
+                }
+                val params = WindowManager.LayoutParams(
+                    bounds.width,
+                    bounds.height,
+                    overlayHost.windowType,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = bounds.left
+                    y = bounds.top
+                }
+                try {
+                    windowManager.addView(view, params)
+                    compatibilityResizeProxy = view
+                    compatibilityResizeParams = params
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Could not show compatibility resize preview", t)
+                }
+            } else {
+                updateCompatibilityResizePreviewNow(bounds)
+            }
+        }
+    }
+
+    /** Move the compatibility preview at cursor cadence; no task resize occurs. */
+    fun updateCompatibilityResizePreview(bounds: WindowBounds) {
+        val shouldPost = synchronized(compatibilityResizeLock) {
+            pendingCompatibilityResizeBounds = bounds
+            if (compatibilityResizeUpdatePosted) {
+                false
+            } else {
+                compatibilityResizeUpdatePosted = true
+                true
+            }
+        }
+        if (!shouldPost) return
+        // One layout update per display frame is enough for a smooth outline
+        // and prevents 150-240 Hz trackpad input from flooding WindowManager.
+        uiHandler.postDelayed({
+            val latest = synchronized(compatibilityResizeLock) {
+                compatibilityResizeUpdatePosted = false
+                pendingCompatibilityResizeBounds.also {
+                    pendingCompatibilityResizeBounds = null
+                }
+            }
+            latest?.let { updateCompatibilityResizePreviewNow(it) }
+        }, 16L)
+    }
+
+    /**
+     * Keep the final outline briefly while WindowManager applies the one real
+     * resize, then remove it. The delay bridges Pixel's short bounds transition
+     * so the cursor never appears parked on empty space between preview and app.
+     */
+    fun finishCompatibilityResizePreview(delayMs: Long = 300L) {
+        uiHandler.post {
+            pendingCompatibilityResizeHide?.let { uiHandler.removeCallbacks(it) }
+            val hide = Runnable {
+                hideCompatibilityResizePreviewNow()
+                pendingCompatibilityResizeHide = null
+            }
+            pendingCompatibilityResizeHide = hide
+            uiHandler.postDelayed(hide, delayMs.coerceAtLeast(0L))
+        }
+    }
+
+    /** Remove a compatibility preview immediately (teardown/cancel path). */
+    fun cancelCompatibilityResizePreview() {
+        uiHandler.post {
+            pendingCompatibilityResizeHide?.let { uiHandler.removeCallbacks(it) }
+            pendingCompatibilityResizeHide = null
+            synchronized(compatibilityResizeLock) {
+                pendingCompatibilityResizeBounds = null
+                compatibilityResizeUpdatePosted = false
+            }
+            hideCompatibilityResizePreviewNow()
+        }
+    }
+
+    private fun updateCompatibilityResizePreviewNow(bounds: WindowBounds) {
+        val params = compatibilityResizeParams ?: return
+        params.x = bounds.left
+        params.y = bounds.top
+        params.width = bounds.width
+        params.height = bounds.height
+        compatibilityResizeProxy?.let { view ->
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+    }
+
+    private fun hideCompatibilityResizePreviewNow() {
+        compatibilityResizeProxy?.let { runCatching { windowManager.removeView(it) } }
+        compatibilityResizeProxy = null
+        compatibilityResizeParams = null
+    }
+
     private fun applyToFront(action: (taskId: Int) -> Unit) {
         applyToFrontTask { action(it.taskId) }
     }
@@ -1205,6 +1531,7 @@ class TopWindowBarOverlay(
      */
     private fun arrangeEvenly() {
         val s = scope ?: return
+        yieldForLayoutAction()
         // Shared with the trackpad's arrange button. Pass our cached width as the
         // floor (the ultrawide stale-metrics guard) and our display as primary.
         WindowArranger.arrangeEvenly(s, display.displayId, floorW = displayW)
@@ -1303,6 +1630,7 @@ class TopWindowBarOverlay(
      *  window actions do (VD id can mismatch where tasks are registered). */
     private fun stackWindows() {
         val s = scope ?: return
+        yieldForLayoutAction()
         s.launch {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -1744,7 +2072,29 @@ class TopWindowBarOverlay(
             "stack" -> requireWindows(2, "Need at least 2 windows to stack") { stackWindows() }
             "restoreSession" -> restoreLastSession()
             "closeAll" -> closeAllExternalApps()
-            "windowTopBar" -> requireWindows(1, "No windows") { toggleWindowTopBar() }
+            "windowTopBar" -> requestWindowTopBarAction()
+        }
+    }
+
+    /** Explain why the caption action cannot run instead of silently ignoring it. */
+    private fun requestWindowTopBarAction() {
+        val state = lastWinState
+        when {
+            state == null || state.count == 0 -> showWindowTopBarMessage("Open an app window first.")
+            !com.portalpad.app.service.PortalPadAccessibilityService.captionAvailable.value ->
+                showWindowTopBarMessage("This action requires an Android window title bar or mini bar.")
+            else -> toggleWindowTopBar()
+        }
+    }
+
+    private fun showWindowTopBarMessage(message: String) {
+        runCatching {
+            com.portalpad.app.presentation.GlassesToast.show(
+                com.portalpad.app.PortalPadApp.instance,
+                display,
+                message,
+                3000L,
+            )
         }
     }
 
@@ -1787,6 +2137,16 @@ class TopWindowBarOverlay(
      */
     private fun refreshCaptionLabel() {
         val btn = captionButton ?: return
+        val state = lastWinState
+        val unavailableLabel = when {
+            state == null || state.count == 0 -> "Open a window to check support"
+            !state.hasCaption -> "Window title bar unavailable"
+            else -> null
+        }
+        if (unavailableLabel != null) {
+            uiHandler.post { btn.contentDescription = unavailableLabel }
+            return
+        }
         scope?.launch(Dispatchers.IO) {
             val collapsed = runCatching {
                 com.portalpad.app.service.PortalPadAccessibilityService.instance?.captionCollapsedState()
@@ -1801,7 +2161,7 @@ class TopWindowBarOverlay(
     }
 
     /** Start the availability poll (desktop mode only): every ~2s recompute the
-     *  window state and, when it changes, dim/undim each control. Lives in [scope],
+     *  window state and, when it changes, update each control. Lives in [scope],
      *  so it's cancelled in dismiss(). */
     private fun startAvailabilityPolling() {
         availabilityPollJob?.cancel()
@@ -1809,6 +2169,20 @@ class TopWindowBarOverlay(
         val s = scope ?: return
         availabilityPollJob = s.launch {
             var lastSig: String? = null
+            // Caption nodes can settle after the task list has already stopped
+            // changing, so they need a small independent poll. WindowMonitor's
+            // StateFlow deliberately deduplicates identical task snapshots.
+            val captionFlow = kotlinx.coroutines.flow.flow {
+                while (true) {
+                    emit(
+                        runCatching {
+                            com.portalpad.app.service.PortalPadAccessibilityService
+                                .instance?.captionHandles()?.isNotEmpty() == true
+                        }.getOrDefault(false),
+                    )
+                    kotlinx.coroutines.delay(2000L)
+                }
+            }
             // Derive availability from the shared WindowMonitor snapshot (one poll
             // for the whole app) combined with the saved-session flow, instead of
             // running our own ~2s shell enumeration. count/hasMaximized refresh on
@@ -1816,7 +2190,8 @@ class TopWindowBarOverlay(
             kotlinx.coroutines.flow.combine(
                 com.portalpad.app.PortalPadApp.instance.windowMonitor.snapshot,
                 com.portalpad.app.PortalPadApp.instance.prefs.lastSession,
-            ) { snap, session ->
+                captionFlow,
+            ) { snap, session, hasCaption ->
                 WinState(
                     snap.tasks.count { isUserWindow(it) },
                     snap.hasMaximized,
@@ -1825,9 +2200,11 @@ class TopWindowBarOverlay(
                         isUserWindow(it) && it.taskId != snap.maximizedId &&
                             !freeform.isMaximizedPackage(it.packageName)
                     },
+                    hasCaption = hasCaption,
                 )
             }.collect { state ->
-                val sig = "${state.count}|${state.hasMaximized}|${state.hasSession}|${state.maximizable}"
+                val sig = "${state.count}|${state.hasMaximized}|${state.hasSession}" +
+                    "|${state.maximizable}|${state.hasCaption}"
                 if (sig != lastSig) {
                     lastSig = sig
                     lastWinState = state
@@ -1878,6 +2255,8 @@ class TopWindowBarOverlay(
         pendingSizeRecreate?.let { uiHandler.removeCallbacks(it) }; pendingSizeRecreate = null
         revealJob?.cancel(); revealJob = null
         autoHideJob?.cancel(); autoHideJob = null
+        topInteractionOwner = TopInteractionOwner.NONE
+        layoutActionYieldUntilExit = false
         configObserverScope?.cancel(); configObserverScope = null
         zoneHighlightView?.let { runCatching { windowManager.removeView(it) } }
         zoneHighlightView = null
@@ -1897,6 +2276,13 @@ class TopWindowBarOverlay(
         mode = Mode.IDLE
         shown = false
         hideProxy()
+        pendingCompatibilityResizeHide?.let { uiHandler.removeCallbacks(it) }
+        pendingCompatibilityResizeHide = null
+        synchronized(compatibilityResizeLock) {
+            pendingCompatibilityResizeBounds = null
+            compatibilityResizeUpdatePosted = false
+        }
+        hideCompatibilityResizePreviewNow()
         container?.let { runCatching { windowManager.removeView(it) } }
         container = null
         barParams = null

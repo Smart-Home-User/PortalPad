@@ -34,6 +34,7 @@ import com.portalpad.app.data.BackupManager
 import com.portalpad.app.data.BackupWorker
 import com.portalpad.app.data.PreferencesRepository
 import com.portalpad.app.service.PortalPadForegroundService
+import com.portalpad.app.service.XrealBeamProSettings
 import com.portalpad.app.ui.settings.SettingsScreen
 import com.portalpad.app.ui.theme.PortalPadTheme
 import com.portalpad.app.data.AccessMode
@@ -50,6 +51,25 @@ class MainActivity : PinnedDensityActivity() {
     // serves both the Enable and Launch-trackpad paths.
     private val showReadinessDialog = mutableStateOf(false)
     private var readinessProceedAction: () -> Unit = {}
+    private val showBeamAirCastingDialog = mutableStateOf(false)
+    private val beamAirCastingRootReady = mutableStateOf(false)
+    private val beamAirCastingBusy = mutableStateOf(false)
+    private var beamAirCastingProceedAction: () -> Unit = {}
+    private var pixelGuardDisplayListenerRegistered = false
+    private var pixelServiceStartRequested = false
+    private val pixelGuardDisplayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            refreshPixelDesktopGuard()
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            refreshPixelDesktopGuard()
+        }
+
+        // Window/cursor activity makes this fire continuously. A physical
+        // attach/detach is all this guard needs.
+        override fun onDisplayChanged(displayId: Int) = Unit
+    }
 
     // ─── Storage Access Framework launchers ─────────────────────────────────
     //
@@ -256,7 +276,92 @@ class MainActivity : PinnedDensityActivity() {
                         },
                     )
                 }
+                if (showBeamAirCastingDialog.value) {
+                    BeamAirCastingDialog(
+                        rootReady = beamAirCastingRootReady.value,
+                        busy = beamAirCastingBusy.value,
+                        onDismiss = { dismissBeamAirCastingDialog() },
+                        onContinueAnyway = { continueBeamAirCastingLaunch() },
+                        onEnableWithRoot = { enableBeamAirCastingFromDialog() },
+                        onOpenMyGlasses = { openBeamAirCastingSettings() },
+                    )
+                }
             }
+        }
+        handleBeamAirCastingLaunchRequest(intent)
+        lifecycleScope.launch {
+            (application as PortalPadApp).serviceRunning.collect { running ->
+                if (running) pixelServiceStartRequested = false
+                if (
+                    lifecycle.currentState.isAtLeast(
+                        androidx.lifecycle.Lifecycle.State.STARTED,
+                    )
+                ) {
+                    refreshPixelDesktopGuard()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleBeamAirCastingLaunchRequest(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice()) {
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            runCatching { dm.registerDisplayListener(pixelGuardDisplayListener, null) }
+                .onSuccess { pixelGuardDisplayListenerRegistered = true }
+            refreshPixelDesktopGuard()
+        }
+    }
+
+    override fun onStop() {
+        if (pixelGuardDisplayListenerRegistered) {
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            runCatching { dm.unregisterDisplayListener(pixelGuardDisplayListener) }
+            pixelGuardDisplayListenerRegistered = false
+        }
+        // A running service owns the underlay for the whole session. With no
+        // service, it belongs only to the visible MainActivity and must not
+        // linger after the user leaves PortalPad.
+        if (
+            !(application as PortalPadApp).serviceRunning.value &&
+            !pixelServiceStartRequested
+        ) {
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
+        }
+        super.onStop()
+    }
+
+    private fun refreshPixelDesktopGuard() {
+        if (!com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice()) return
+        val display = realExternalDisplay()
+        if (display == null) {
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
+            return
+        }
+        if ((application as PortalPadApp).serviceRunning.value) {
+            // Never create a new guard above an already-live mirror. The service
+            // creates it before attaching the mirror; MainActivity only updates
+            // that existing underlay.
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.markRunningIfShowing()
+        } else {
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.showServiceStopped(
+                applicationContext,
+                display,
+            )
+        }
+    }
+
+    private fun handleBeamAirCastingLaunchRequest(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_CHECK_BEAM_AIR_CASTING, false) != true) return
+        intent.removeExtra(EXTRA_CHECK_BEAM_AIR_CASTING)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            launchTrackpad()
         }
     }
 
@@ -274,6 +379,15 @@ class MainActivity : PinnedDensityActivity() {
             // pushing the updated flag to WM immediately.
             window.attributes = window.attributes
             Log.d(TAG, "applyShowWhenLocked($show) + relayout")
+        }
+    }
+
+    /** Home / recents. See TrackpadActivity.onUserLeaveHint. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        runCatching {
+            (applicationContext as PortalPadApp)
+                .noteUserLeftDeliberately("onUserLeaveHint main")
         }
     }
 
@@ -314,12 +428,112 @@ class MainActivity : PinnedDensityActivity() {
      *  readiness check as Enable (the trackpad needs the same prerequisites). */
     private fun launchTrackpad() {
         gateOnReadiness {
-            startActivity(
-                Intent(this, TrackpadActivity::class.java).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
-                ).putExtra(TrackpadActivity.EXTRA_KEEP_CURRENT, true),
-            )
+            checkBeamAirCastingBeforeTrackpad {
+                startActivity(
+                    Intent(this, TrackpadActivity::class.java).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    ).putExtra(TrackpadActivity.EXTRA_KEEP_CURRENT, true),
+                )
+            }
         }
+    }
+
+    /**
+     * Air Casting is a persistent Beam Pro setup choice, so starting/stopping
+     * PortalPad never changes it. We only warn immediately before TrackPad would
+     * launch. Unknown/provider-unavailable states do not block other devices or
+     * future My Glasses versions.
+     */
+    private fun checkBeamAirCastingBeforeTrackpad(action: () -> Unit) {
+        if (showBeamAirCastingDialog.value) {
+            beamAirCastingProceedAction = action
+            return
+        }
+        if (
+            !hasExternalDisplay() ||
+            !XrealBeamProSettings.isAvailable(applicationContext)
+        ) {
+            action()
+            return
+        }
+
+        lifecycleScope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val app = application as PortalPadApp
+                val mode = app.prefs.accessMode.first()
+                val rootReady = mode == AccessMode.ROOT &&
+                    runCatching { app.root.isReady }.getOrDefault(false)
+                val state = XrealBeamProSettings.readAirCastingState(
+                    applicationContext,
+                    if (rootReady) app.root else null,
+                )
+                val shouldWarn = if (rootReady) {
+                    // Root can verify both halves. A mismatch is not safe to
+                    // present as enabled.
+                    state.verifiedEnabled != true &&
+                        (state.storedEnabled != null || state.systemEnabled != null)
+                } else {
+                    // Without Root, the exported My Glasses provider is the only
+                    // readable source. If it is unavailable, do not block.
+                    state.storedEnabled == false
+                }
+                Pair(rootReady, shouldWarn)
+            }
+
+            if (!result.second) {
+                action()
+                return@launch
+            }
+            // Enable() may already have put up its transition cover in
+            // anticipation of auto-launch. Lift it before showing an actionable
+            // phone-side warning.
+            com.portalpad.app.presentation.DisableTransitionOverlay.dismiss()
+            beamAirCastingRootReady.value = result.first
+            beamAirCastingProceedAction = action
+            showBeamAirCastingDialog.value = true
+        }
+    }
+
+    private fun enableBeamAirCastingFromDialog() {
+        if (!beamAirCastingRootReady.value || beamAirCastingBusy.value) return
+        beamAirCastingBusy.value = true
+        lifecycleScope.launch {
+            val changed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val app = application as PortalPadApp
+                XrealBeamProSettings.setAirCastingEnabled(
+                    applicationContext,
+                    app.root,
+                    true,
+                )
+            }
+            beamAirCastingBusy.value = false
+            if (changed) {
+                dismissBeamAirCastingDialog()
+                toast("Default Air Casting enabled — unplug and replug your glasses")
+            } else {
+                toast("Couldn’t change Default Air Casting")
+            }
+        }
+    }
+
+    private fun openBeamAirCastingSettings() {
+        dismissBeamAirCastingDialog()
+        if (!XrealBeamProSettings.openAirCastingSettings(this)) {
+            toast("Couldn’t open My Glasses settings")
+        }
+    }
+
+    private fun continueBeamAirCastingLaunch() {
+        showBeamAirCastingDialog.value = false
+        val action = beamAirCastingProceedAction
+        beamAirCastingProceedAction = {}
+        action()
+    }
+
+    private fun dismissBeamAirCastingDialog() {
+        showBeamAirCastingDialog.value = false
+        beamAirCastingBusy.value = false
+        beamAirCastingProceedAction = {}
     }
 
     /** If all prerequisites are satisfied, run [action] now. Otherwise stash it
@@ -373,12 +587,21 @@ class MainActivity : PinnedDensityActivity() {
                 applicationContext, maxMs = 4000L, status = "Launching PortalPad…",
             )
         }
+        realExternalDisplay()?.let { display ->
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.showStarting(
+                applicationContext,
+                display,
+            )
+        }
+        pixelServiceStartRequested = true
 
         try {
             PortalPadForegroundService.start(this)
         } catch (t: Throwable) {
             Log.e(TAG, "Service start failed", t)
+            pixelServiceStartRequested = false
             com.portalpad.app.presentation.DisableTransitionOverlay.dismiss()
+            refreshPixelDesktopGuard()
             toast("Couldn't start service: ${t.message}")
             return
         }
@@ -393,14 +616,24 @@ class MainActivity : PinnedDensityActivity() {
         }.getOrDefault(true)
 
         if (hasExternalDisplay() && autoLaunch) {
-            startActivity(Intent(this, TrackpadActivity::class.java))
-            // Give the trackpad activity a moment to come to the foreground, then
-            // lift the cover. (TrackpadActivity could also dismiss it on its own
-            // first frame, but a short delay keeps this self-contained.)
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                { com.portalpad.app.presentation.DisableTransitionOverlay.dismiss() },
-                1200L,
-            )
+            // The service starts regardless. Air Casting is checked only before
+            // the automatic TrackPad launch and is never silently changed.
+            checkBeamAirCastingBeforeTrackpad {
+                // Re-show after "Continue anyway"; the Beam warning dismisses
+                // the cover so its actions stay visible on the phone.
+                com.portalpad.app.presentation.DisableTransitionOverlay.showUntilDismissed(
+                    applicationContext,
+                    maxMs = 4000L,
+                    status = "Launching PortalPad...",
+                )
+                startActivity(Intent(this, TrackpadActivity::class.java))
+                // Give the trackpad activity a moment to come to the foreground,
+                // then lift the cover.
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                    { com.portalpad.app.presentation.DisableTransitionOverlay.dismiss() },
+                    1200L,
+                )
+            }
         } else if (!hasExternalDisplay()) {
             com.portalpad.app.presentation.DisableTransitionOverlay.dismiss()
             toast("Service started — connect an external display to begin")
@@ -408,13 +641,17 @@ class MainActivity : PinnedDensityActivity() {
     }
 
     private fun hasExternalDisplay(): Boolean {
+        return realExternalDisplay() != null
+    }
+
+    private fun realExternalDisplay(): android.view.Display? {
         val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
         // Strict: only a REAL physical external display (HDMI/DP/USB-C/glasses)
         // counts — NOT a virtual display spawned by a USB-C PC link, scrcpy,
         // screen mirroring, or the "Simulate secondary displays" dev option.
         // (Was: any non-default display, which auto-launched the trackpad when
         // merely tethered to a PC.)
-        return dm.displays.any { DisplayUtil.isRealExternalDisplay(it) }
+        return dm.displays.firstOrNull { DisplayUtil.isRealExternalDisplay(it) }
     }
 
     private fun startPicker(target: String) {
@@ -431,12 +668,68 @@ class MainActivity : PinnedDensityActivity() {
     companion object { private const val TAG = "MainActivity"
         const val EXTRA_OPEN_PRIVILEGE = "open_privilege"
         const val EXTRA_OPEN_SETUP = "open_setup"
+        const val EXTRA_CHECK_BEAM_AIR_CASTING = "check_beam_air_casting"
 
         /** Open straight to the Controls tab. Used by the keyboard button's
          *  long-press "Open Controls page" row, which otherwise lands on Start
          *  and leaves the user to find the keyboard section themselves. */
         const val EXTRA_OPEN_CONTROLS = "open_controls"
     }
+}
+
+@Composable
+private fun BeamAirCastingDialog(
+    rootReady: Boolean,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onContinueAnyway: () -> Unit,
+    onEnableWithRoot: () -> Unit,
+    onOpenMyGlasses: () -> Unit,
+) {
+    androidx.compose.material3.AlertDialog(
+        modifier = Modifier.border(
+            1.dp,
+            com.portalpad.app.ui.theme.AbPrimaryDim,
+            androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            androidx.compose.material3.TextButton(
+                enabled = !busy,
+                onClick = if (rootReady) onEnableWithRoot else onOpenMyGlasses,
+            ) {
+                androidx.compose.material3.Text(
+                    when {
+                        busy -> "Enabling..."
+                        rootReady -> "Enable Air Casting"
+                        else -> "Open Air Casting settings"
+                    },
+                )
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(
+                enabled = !busy,
+                onClick = onContinueAnyway,
+            ) {
+                androidx.compose.material3.Text("Continue anyway")
+            }
+        },
+        title = {
+            androidx.compose.material3.Text("Default Air Casting is off")
+        },
+        text = {
+            androidx.compose.material3.Text(
+                if (rootReady) {
+                    "PortalPad can enable it with Root. Then unplug and replug " +
+                        "your glasses before launching TrackPad again."
+                } else {
+                    "Enable it in My Glasses, then unplug and replug your " +
+                        "glasses before launching TrackPad again."
+                },
+            )
+        },
+    )
 }
 
 /**

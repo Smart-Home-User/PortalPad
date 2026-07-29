@@ -180,6 +180,11 @@ class TrackpadActivity : PinnedDensityActivity() {
                 DisplayLinkDegradedNotice()
             }
         }
+        // ORDER MATTERS. OnBackPressedDispatcher runs callbacks most-recently-
+        // added FIRST, so registering this BEFORE the IME guard puts it
+        // underneath: keyboard dismissal wins, then up-navigation, then the
+        // system default.
+        installUpToStartPageBack()
         installPhoneImeBackGuard()
 
         // Auto-finish when the external display disconnects.
@@ -391,6 +396,63 @@ class TrackpadActivity : PinnedDensityActivity() {
      * merely lowering the keyboard. Consume it only while this window's real IME
      * insets are visible; all ordinary Back presses keep their normal behavior.
      */
+    /**
+     * Back from the trackpad goes UP to the Start page instead of straight out
+     * of PortalPad - but only when there is nothing of ours beneath us.
+     *
+     * [isTaskRoot] is the discriminator. If the Start page (or any other
+     * PortalPad screen) is already below in this task, ordinary Back returns
+     * there on its own and this steps aside. Only when the trackpad IS the task
+     * root - launched fresh, or from the floating bubble over another app -
+     * would Back leave the app entirely, and that is the case SH asked to
+     * change.
+     *
+     * SCOPE, per SH: this is activity-scoped by construction. While PortalPad
+     * is backgrounded its activities are not in the back-dispatch chain at all,
+     * so Android's default Back is completely untouched everywhere else. The
+     * Start page gets NO handler, so Back there behaves normally (home /
+     * previous app), which is what the user expects after launching PortalPad
+     * from the launcher.
+     */
+    private fun installUpToStartPageBack() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!isTaskRoot) {
+                        // Something of ours is below - let normal Back reach it.
+                        // Same step-aside dance as the IME guard.
+                        isEnabled = false
+                        try {
+                            onBackPressedDispatcher.onBackPressed()
+                        } finally {
+                            if (!isFinishing && !isDestroyed) isEnabled = true
+                        }
+                        return
+                    }
+                    Log.d(TAG, "BACK: task root — going up to the Start page")
+                    runCatching {
+                        // Pinned to the phone for the same reason every other
+                        // launch here is: a singleTask activity can otherwise
+                        // resume on the external display.
+                        val opts = android.app.ActivityOptions.makeBasic().apply {
+                            runCatching { launchDisplayId = android.view.Display.DEFAULT_DISPLAY }
+                        }
+                        startActivity(
+                            android.content.Intent(this@TrackpadActivity, MainActivity::class.java)
+                                .addFlags(
+                                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                                ),
+                            opts.toBundle(),
+                        )
+                    }
+                    finish()
+                }
+            },
+        )
+    }
+
     private fun installPhoneImeBackGuard() {
         onBackPressedDispatcher.addCallback(
             this,
@@ -574,6 +636,13 @@ class TrackpadActivity : PinnedDensityActivity() {
             com.portalpad.app.service.PortalPadForegroundService.refocusGlasses()
             Log.d(TAG, "refocusExternalDisplay: re-asserting focus on external display (top task)")
         }.onFailure { Log.w(TAG, "refocusExternalDisplay failed", it) }
+    }
+
+    /** Home / recents. Android raises this ONLY for user-driven departure, so
+     *  it is the right signal to suppress the MainActivity reassert. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        runCatching { app.noteUserLeftDeliberately("onUserLeaveHint trackpad") }
     }
 
     override fun onDestroy() {
@@ -765,6 +834,33 @@ class TrackpadActivity : PinnedDensityActivity() {
         @Volatile
         var applyAutoLaunchInterface: (() -> Unit)? = null
 
+        /**
+         * Theater top-bar bridge. A request can arrive while the phone interface
+         * is already composed, backgrounded, or not created yet. The two live
+         * callbacks cover warm state; [gestureControlsPending] carries the same
+         * request into a cold Remote composition.
+         */
+        @Volatile
+        var openGestureControlsInterfaceTrigger: (() -> Unit)? = null
+
+        @Volatile
+        var remoteGestureInputTrigger: (() -> Unit)? = null
+
+        @Volatile
+        private var gestureControlsPending: Boolean = false
+
+        fun requestGestureControls() {
+            gestureControlsPending = true
+            openGestureControlsInterfaceTrigger?.invoke()
+            remoteGestureInputTrigger?.invoke()
+        }
+
+        fun consumeGestureControlsRequest(): Boolean {
+            if (!gestureControlsPending) return false
+            gestureControlsPending = false
+            return true
+        }
+
         /** Set by the trackpad screen while composed: shows the phone-side
          *  permission consent dialog for an app on the external display. Hosted
          *  in THIS activity's composition because One UI buried both a service
@@ -792,6 +888,34 @@ private fun launchSettingsOnPhone(ctx: android.content.Context, extraFlags: Int 
     }
     runCatching { ctx.startActivity(intent, opts.toBundle()) }
         .onFailure { runCatching { ctx.startActivity(intent) } }
+}
+
+/**
+ * Launch a PortalPad phone-only screen explicitly on display 0.
+ *
+ * Application-context launches can inherit the externally focused PortalPad
+ * task on some Pixel builds. That made pickers/customizers appear as portrait
+ * panels on the external desktop. Do not fall back to a display-unspecified
+ * launch here: failing closed is better than leaking phone UI onto the display.
+ */
+private fun launchPhoneOnlyActivity(
+    context: android.content.Context,
+    intent: android.content.Intent,
+): Boolean {
+    val phoneIntent = android.content.Intent(intent)
+        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    val options = android.app.ActivityOptions.makeBasic()
+        .setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY)
+    return runCatching {
+        context.startActivity(phoneIntent, options.toBundle())
+        true
+    }.onFailure {
+        android.util.Log.e(
+            "PhoneOnlyLaunch",
+            "Unable to launch ${phoneIntent.component} on display 0",
+            it,
+        )
+    }.getOrDefault(false)
 }
 
 /**
@@ -1090,11 +1214,9 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
     androidx.compose.runtime.LaunchedEffect(physIdForQr) {
         if (physIdForQr == null) {
             showQrScanner = false
-            // Both wheels dismiss too: they float in their own Dialog windows
-            // ABOVE the activity, so the "External Display Disconnected"
-            // banner rendered BEHIND an open wheel (field). Everything a wheel
-            // launches targets the display that just left, so self-dismissal
-            // is also the honest state — and the banner shows unobstructed.
+            // Both wheels dismiss too. Everything a wheel launches targets the
+            // display that just left, so self-dismissal is the honest state and
+            // lets the disconnected banner replace the wheel unobstructed.
             showQuickWheel = false
             showWindowWheel = false
         }
@@ -1174,6 +1296,23 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             }
         }
         onDispose { TrackpadActivity.applyAutoLaunchInterface = null }
+    }
+    DisposableEffect(Unit) {
+        TrackpadActivity.openGestureControlsInterfaceTrigger = {
+            viewMode = com.portalpad.app.ui.trackpad.TrackpadViewMode.REMOTE
+            showAppDrawer = false
+            showQuickWheel = false
+            showWindowWheel = false
+            showQrScanner = false
+            trackpadActivity?.refreshVolumeSession()
+            scope.launch {
+                app.prefs.setBool(
+                    com.portalpad.app.data.PreferencesRepository.Keys.LAST_MODE_WAS_REMOTE,
+                    true,
+                )
+            }
+        }
+        onDispose { TrackpadActivity.openGestureControlsInterfaceTrigger = null }
     }
     val backAction = app.prefs.backAction.collectAsState(initial = BackAction.System).value
     val backStyle = app.prefs.backButtonStyle.collectAsState(initial = null).value
@@ -1529,11 +1668,26 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
         }
     }
 
+    // A visible wheel temporarily makes the Activity edge-to-edge so only its
+    // dim scrim can paint behind Android navigation. Counter-pad the normal
+    // interface by the same live inset; the trackpad, air-mouse and remote
+    // controls must never slide underneath the system buttons/gesture region.
+    val wheelHostBottomInset = if (showQuickWheel || showWindowWheel) {
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    } else {
+        0.dp
+    }
+
     Column(
         Modifier
             .fillMaxSize()
             .background(AbBackground)
-            .padding(8.dp),
+            .padding(
+                start = 8.dp,
+                top = 8.dp,
+                end = 8.dp,
+                bottom = 8.dp + wheelHostBottomInset,
+            ),
     ) {
         TrackpadTopBar(
             mode = viewMode,
@@ -1964,12 +2118,7 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
                         }
                     }
                     if (!launched) {
-                        runCatching {
-                            app.startActivity(
-                                android.content.Intent(action)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
-                        }
+                        launchPhoneOnlyActivity(app, android.content.Intent(action))
                     }
                 }.start()
             },
@@ -1999,9 +2148,9 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             },
             onCustomize = {
                 showKeyboardMenu.value = false
-                app.startActivity(
+                launchPhoneOnlyActivity(
+                    app,
                     android.content.Intent(app, com.portalpad.app.ui.settings.ButtonCustomizeActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra("target", "keyboard"),
                 )
             },
@@ -2065,8 +2214,8 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
         }
         com.portalpad.app.ui.trackpad.QuickWheelOverlay(
             slots = wheelSlots,
-            // Activity-measured nav inset: the wheel's Dialog window sometimes
-            // resolves 0 for it and clipped its bottom chips (field).
+            // Activity-measured nav inset keeps the bottom chips clear even when
+            // a fullscreen window does not dispatch a navigation-bar inset.
             fallbackBottomInset = WindowInsets.navigationBars
                 .asPaddingValues().calculateBottomPadding(),
             onLaunchSlot = { entry ->
@@ -2075,9 +2224,9 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             },
             onAssignSlot = { index ->
                 showQuickWheel = false
-                app.startActivity(
+                launchPhoneOnlyActivity(
+                    app,
                     android.content.Intent(app, com.portalpad.app.ui.settings.AppPickerActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra("target", "wheel:$index"),
                 )
             },
@@ -2159,17 +2308,17 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
             target = target,
             onAssign = {
                 longPressMenuTarget = null
-                app.startActivity(
+                launchPhoneOnlyActivity(
+                    app,
                     android.content.Intent(app, com.portalpad.app.ui.settings.AppPickerActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra("target", target),
                 )
             },
             onCustomize = {
                 longPressMenuTarget = null
-                app.startActivity(
+                launchPhoneOnlyActivity(
+                    app,
                     android.content.Intent(app, com.portalpad.app.ui.settings.ButtonCustomizeActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         .putExtra("target", target),
                 )
             },
@@ -2186,10 +2335,8 @@ private fun TrackpadScreen(injector: InputInjector, initialMode: String) {
     }
 
     // When the external display disconnects, dismiss the radial + app-drawer
-    // overlays. They're Dialogs (their own window, above the activity) and they
-    // act on the external display's windows/apps — useless once it's gone — so
-    // otherwise they sit ON TOP of the DisconnectBanner below and hide it.
-    // Closing them lets the banner (rendered in the activity) come through.
+    // overlays. They act on the external display's windows/apps — useless once
+    // it is gone — so closing them lets the DisconnectBanner below replace them.
     androidx.compose.runtime.LaunchedEffect(externalDisplayId) {
         if (externalDisplayId == null) {
             showWindowWheel = false

@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.os.Bundle
+import android.util.Log
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -60,6 +62,31 @@ import kotlinx.coroutines.withContext
 class AppPickerActivity : com.portalpad.app.PinnedDensityActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Safety net for any future call site that forgets to pin this phone UI
+        // to display 0. On Pixel, an application-context NEW_TASK launch can
+        // otherwise join the externally focused PortalPad task and render this
+        // portrait picker over the desktop.
+        val currentDisplayId = window.decorView.display?.displayId
+        if (currentDisplayId != null && currentDisplayId != Display.DEFAULT_DISPLAY) {
+            val phoneIntent = Intent(intent)
+                .setClass(this, AppPickerActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val options = android.app.ActivityOptions.makeBasic()
+                .setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+            runCatching {
+                startActivity(phoneIntent, options.toBundle())
+            }.onFailure {
+                Log.e(
+                    "PortalPadPicker",
+                    "Unable to redirect picker from display $currentDisplayId to display 0",
+                    it,
+                )
+            }
+            finish()
+            return
+        }
+
         lockOrientationDefault()
         applyForcedOrientation()
         val target = intent.getStringExtra("target") ?: "home"

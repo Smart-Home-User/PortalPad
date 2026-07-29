@@ -94,7 +94,8 @@ class ArrangeWindowsActivity : com.portalpad.app.PinnedDensityActivity() {
             tasks = withContext(Dispatchers.IO) {
                 runCatching { app.freeform.listTasks(displayId) }.getOrDefault(emptyList())
                     .filter { rt ->
-                        !rt.packageName.contains("launcher", ignoreCase = true) &&
+                        rt.visible &&
+                            !rt.packageName.contains("launcher", ignoreCase = true) &&
                             !rt.packageName.contains("nexuslauncher", ignoreCase = true) &&
                             rt.packageName != "com.portalpad.app"
                     }
@@ -131,6 +132,7 @@ class ArrangeWindowsActivity : com.portalpad.app.PinnedDensityActivity() {
             val (w, h) = canvasSize()
             lifecycleScope.launch {
                 withContext(Dispatchers.IO) {
+                    app.freeform.clearAllMaximized()
                     val n = ordered.size
                     ordered.forEachIndexed { i, task ->
                         runCatching { app.freeform.resizeToFreeform(task, WindowBounds.evenColumn(i, n, w, h), w, h) }

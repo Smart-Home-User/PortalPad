@@ -444,9 +444,13 @@ class DockOverlay(
         // when desktop mode is disabled.
         val runningTasksFlow = remember {
             // Derived from the shared WindowMonitor snapshot (one poll for the app)
-            // instead of a private 2s enumeration. closedMinimizedList() is an
-            // in-memory registry, not a binder call, so it's read per emission.
-            app.windowMonitor.snapshot.map { snap ->
+            // instead of a private 2s enumeration. The close-minimized registry
+            // is a separate live flow because forgetting an already-closed row
+            // does not alter Android's task snapshot.
+            kotlinx.coroutines.flow.combine(
+                app.windowMonitor.snapshot,
+                app.freeform.closedMinimizedWindows,
+            ) { snap, closedWindows ->
                 if (!snap.desktop) {
                     emptyList()
                 } else {
@@ -454,7 +458,7 @@ class DockOverlay(
                     // (FreeformManager registry: package + bounds, surviving the
                     // task's death). Synthetic registry id as taskId; the restore/
                     // close callbacks branch on isClosedId.
-                    val closed = app.freeform.closedMinimizedList().map { w ->
+                    val closed = closedWindows.map { w ->
                         com.portalpad.app.data.RunningTask(
                             taskId = w.id,
                             packageName = w.packageName,

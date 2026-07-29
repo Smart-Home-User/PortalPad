@@ -10,7 +10,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
@@ -30,6 +29,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withStyle
@@ -66,6 +67,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.zIndex
 import com.portalpad.app.ui.theme.AbBackground
 import com.portalpad.app.ui.theme.AbDanger
 import com.portalpad.app.ui.theme.AbOnSurface
@@ -75,6 +77,7 @@ import com.portalpad.app.ui.theme.AbPrimary
 import com.portalpad.app.ui.theme.AbPrimaryBright
 import com.portalpad.app.ui.theme.AbSurface
 import com.portalpad.app.ui.theme.AbSurfaceElevated
+import com.portalpad.app.data.RemoteGesturePreset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -122,11 +125,13 @@ fun MediaControlsPanel(
 ) {
     val app = com.portalpad.app.PortalPadApp.instance
 
-    // Remote input mode: 0 = D-pad, 1 = Scroll, 2 = Gesture. Selected by the
-    // Input pill (in the cluster, and on the gesture overlay). Session-only,
-    // defaults to D-pad. scrollMode / gestureMode stay as derived flags so the
-    // existing D-pad callbacks below read unchanged.
+    // Remote input mode: 0 = D-pad, 1 = Scroll, 2 = Gesture, 3 = Reader.
+    // The Input pill selects and persists it. Gesture's one-finger preset is
+    // stored separately so returning to Gesture restores the user's rail choice.
     var inputMode by remember { mutableStateOf(0) }
+    var gesturePreset by remember { mutableStateOf(RemoteGesturePreset.DPAD) }
+    val gestureRailOnLeft by app.prefs.remoteGestureRailLeft
+        .collectAsState(initial = false)
     val scrollMode = inputMode == 1
     val gestureMode = inputMode == 2
     val readerMode = inputMode == 3
@@ -141,11 +146,44 @@ fun MediaControlsPanel(
     // setInputMode, which updates the live state AND persists.
     androidx.compose.runtime.LaunchedEffect(Unit) {
         val saved = app.prefs.remoteInputMode.first()
-        if (saved != inputMode) inputMode = saved
+        val openGesture =
+            com.portalpad.app.TrackpadActivity.consumeGestureControlsRequest()
+        val target = if (openGesture) 2 else saved
+        if (target != inputMode) inputMode = target
+        if (openGesture && saved != 2) app.prefs.setRemoteInputMode(2)
+        gesturePreset = RemoteGesturePreset.fromId(app.prefs.remoteGesturePreset.first())
     }
     val setInputMode: (Int) -> Unit = { v ->
         inputMode = v
+        if (v != 2) {
+            com.portalpad.app.service.PortalPadForegroundService.dismissGestureFeedback()
+        }
         readerScope.launch { app.prefs.setRemoteInputMode(v) }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        com.portalpad.app.TrackpadActivity.remoteGestureInputTrigger = {
+            com.portalpad.app.TrackpadActivity.consumeGestureControlsRequest()
+            setInputMode(2)
+        }
+        onDispose {
+            com.portalpad.app.TrackpadActivity.remoteGestureInputTrigger = null
+        }
+    }
+    val previewGesturePreset: (RemoteGesturePreset) -> Unit = { preset ->
+        gesturePreset = preset
+        // The external display follows the stepped rail live. Preview only
+        // changes when the finger crosses a categorical stop, so this remains
+        // responsive without sending a stream of per-pixel overlay updates.
+        if (preset != RemoteGesturePreset.VOLUME) {
+            com.portalpad.app.service.PortalPadForegroundService.showGesturePreset(preset)
+        }
+    }
+    val commitGesturePreset: (RemoteGesturePreset) -> Unit = { preset ->
+        gesturePreset = preset
+        readerScope.launch { app.prefs.setRemoteGesturePreset(preset.id) }
+        if (preset != RemoteGesturePreset.VOLUME) {
+            com.portalpad.app.service.PortalPadForegroundService.showGesturePreset(preset)
+        }
     }
     // Reader brightness: a TRANSIENT override of the GL color pass (value 0 of
     // the tuning vector). Seeded from the saved value on Reader open, driven live
@@ -179,9 +217,13 @@ fun MediaControlsPanel(
     }
     var inClusterMenuOpen by remember { mutableStateOf(false) }
     var overlayMenuOpen by remember { mutableStateOf(false) }
+    var gestureHandMenuOpen by remember { mutableStateOf(false) }
     var showRemoteGuide by remember { mutableStateOf(false) }
     if (showRemoteGuide) {
-        com.portalpad.app.ui.trackpad.RemoteGestureGuideDialog(onDismiss = { showRemoteGuide = false })
+        com.portalpad.app.ui.trackpad.RemoteGestureGuideDialog(
+            preset = gesturePreset,
+            onDismiss = { showRemoteGuide = false },
+        )
     }
 
     // Notification-access state for the slider's "tap to grant" hint. Read once
@@ -216,11 +258,10 @@ fun MediaControlsPanel(
         return (cur * 100 / max)
     }
     fun readMuted(): Boolean {
-        // Muted if AudioManager says so OR the effective volume is zero.
-        // Some apps mute by setting volume to 0 directly without using
-        // AudioManager's mute flag, so we check both.
-        return audioManager.isStreamMute(android.media.AudioManager.STREAM_MUSIC) ||
-            audioManager.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) == 0
+        // Keep true mute distinct from an ordinary 0% level. Gesture's phone
+        // surface and external OSD both show "0%" unless Android's mute flag is
+        // actually active, so unmute can accurately promise a restored level.
+        return audioManager.isStreamMute(android.media.AudioManager.STREAM_MUSIC)
     }
     var volPct by remember { mutableStateOf(readVolPct()) }
     var isMuted by remember { mutableStateOf(readMuted()) }
@@ -474,74 +515,14 @@ fun MediaControlsPanel(
             // (directional swipes + centre tap / long-press) for apps that ignore
             // D-pad navigation. Bordered pill so it reads as a button; labelled
             // "Input:" to avoid clashing with the "Mode:" access label up top.
-            com.portalpad.app.ui.common.AttachedDropdownBox(
+            RemoteInputModeDropdown(
+                inputMode = inputMode,
+                inputModeName = inputModeName,
                 expanded = inClusterMenuOpen,
-                onDismiss = { inClusterMenuOpen = false },
+                onExpandedChange = { inClusterMenuOpen = it },
+                onSelect = setInputMode,
                 modifier = Modifier.align(Alignment.CenterStart),
-                // Pill-matched chrome (SH): the menu reads as part of this
-                // stylized control, not a settings menu that wandered in.
-                menuBackground = Color(0xFF1C1C20),
-                menuBorder = AbPrimary.copy(alpha = 0.62f),
-                anchor = { opensUp ->
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(if (inputMode != 0) AbPrimary.copy(alpha = 0.16f) else Color(0xFF1C1C20))
-                        .border(
-                            1.5.dp,
-                            if (inputMode != 0) AbPrimary.copy(alpha = 0.78f) else Color(0xFFEDEDE8).copy(alpha = 0.18f),
-                            RoundedCornerShape(14.dp),
-                        )
-                        .clickable {
-                            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                            inClusterMenuOpen = true
-                        }
-                        .padding(vertical = 5.dp, horizontal = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            "Input:",
-                            color = if (inputMode != 0) AbPrimaryBright else Color(0xFF8E8E96),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                        )
-                        androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                inputModeName,
-                                color = if (inputMode != 0) Color(0xFFC9A9FF) else Color(0xFFE2E2DE),
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                            )
-                            Text(
-                                if (opensUp) " \u25B4" else " \u25BE",
-                                color = if (inputMode != 0) AbPrimaryBright else Color(0xFF8E8E96),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                }
-                },
-            ) {
-                    listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
-                        if (di > 0) {
-                            androidx.compose.material3.HorizontalDivider(
-                                color = AbPrimary.copy(alpha = 0.30f),
-                            )
-                        }
-                        com.portalpad.app.ui.common.CompactMenuRow(
-                            label = label,
-                            selected = value == inputMode,
-                            selectedColor = AbPrimaryBright,
-                            normalColor = AbOnSurface,
-                        ) {
-                            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                            setInputMode(value)
-                            inClusterMenuOpen = false
-                        }
-                    }
-            }
+            )
             // Volume — vertical slider on the right. The whole group spans the
             // region's full height, so its top aligns with the power button's
             // top edge and its bottom with the Return button's bottom edge.
@@ -852,11 +833,9 @@ fun MediaControlsPanel(
     }
 
         // ── Gesture overlay ──────────────────────────────────────────────
-        // When Input = Gesture, a full-container swipe surface floats on top of
-        // the remote (which stays composed but hidden underneath, so nothing is
-        // resized or restructured). Volume keeps its own column on the right;
-        // power, the Mode label, and the Input dropdown ride on the overlay so
-        // they stay reachable.
+        // A clean one-finger surface with a stepped five-preset scrubber. Ordinary
+        // controls live outside the surface so a blind swipe can begin anywhere
+        // inside it without colliding with Power, Input, Guide, or volume chrome.
         if (gestureMode) {
             Box(
                 Modifier
@@ -874,162 +853,204 @@ fun MediaControlsPanel(
                 Column(
                     Modifier
                         .fillMaxSize()
-                        .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 16.dp),
+                        .padding(start = 20.dp, top = 0.dp, end = 20.dp, bottom = 16.dp),
                 ) {
-                    // Gesture surface: fills the width (even 20dp gutters on both
-                    // sides) and takes all remaining height above the volume row +
-                    // exit strip below. weight(1f) auto-shrinks it to make room for
-                    // those, so no manual repositioning is needed.
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                    // Mode and Input share one measured header row. Along their
+                    // respective horizontal lanes, both are therefore centered
+                    // in the same band between the display selector above and
+                    // the gesture surface / handedness control below. Power is
+                    // independently centered on the left. Handedness still
+                    // moves only the rail below, never Input.
+                    RemoteInputOverlayHeader(
+                        inputMode = inputMode,
+                        inputModeName = inputModeName,
+                        menuOpen = overlayMenuOpen,
+                        onMenuOpenChange = { overlayMenuOpen = it },
+                        onSelectInputMode = setInputMode,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val gestureSurface: @Composable RowScope.() -> Unit = {
                         GesturePad(
-                            onUp = onDpadUp,
-                            onDown = onDpadDown,
-                            onLeft = onDpadLeft,
-                            onRight = onDpadRight,
-                            onTap = onDpadCenter,
-                            onBack = onReturn,
-                            onHome = { app.injector.home() },
+                            preset = gesturePreset,
+                            volumePercent = volPct,
+                            isMuted = isMuted,
+                            // GesturePad owns its haptic timing. Silent key
+                            // callbacks prevent D-pad repeats and hold release
+                            // from adding InputInjector's ordinary button tick.
+                            onDpadUp = app.injector::dpadUpWithoutHaptic,
+                            onDpadDown = app.injector::dpadDownWithoutHaptic,
+                            onDpadLeft = app.injector::dpadLeftWithoutHaptic,
+                            onDpadRight = app.injector::dpadRightWithoutHaptic,
+                            onDpadCenter = app.injector::dpadCenterWithoutHaptic,
+                            onBack = app.injector::backWithoutHaptic,
+                            onScrollUp = app.injector::remoteScrollUp,
+                            onScrollDown = app.injector::remoteScrollDown,
+                            onScrollLeft = app.injector::remoteScrollLeft,
+                            onScrollRight = app.injector::remoteScrollRight,
+                            onScrollTap = app.injector::remoteCenterTap,
+                            onScrollLongPress = app.injector::remoteCenterLongPress,
+                            onSwipeUp = app.injector::remoteTouchSwipeUp,
+                            onSwipeDown = app.injector::remoteTouchSwipeDown,
+                            onSwipeLeft = app.injector::remoteTouchSwipeLeft,
+                            onSwipeRight = app.injector::remoteTouchSwipeRight,
+                            onSwipeTap = app.injector::remoteCenterTap,
+                            onSwipeLongPress = app.injector::remoteCenterLongPress,
                             onPlayPause = onPlayPause,
-                            onPrev = onPrev,
+                            onPrevious = onPrev,
                             onNext = onNext,
-                            onRewind = { app.injector.mediaRew() },
-                            onFastForward = { app.injector.mediaFf() },
-                            onStop = { app.injector.mediaStop() },
-                            onGuide = { showRemoteGuide = true },
-                            modifier = Modifier.fillMaxSize(),
+                            onRewind = onRewind,
+                            onFastForward = onFastForward,
+                            onStop = onStop,
+                            onVolumePercentChange = { pct, clockwise ->
+                                volPct = pct
+                                isMuted = false
+                                onSetVolumePct(pct)
+                                com.portalpad.app.service.PortalPadForegroundService
+                                    .showGestureVolume(
+                                        percent = pct,
+                                        muted = false,
+                                        clockwise = clockwise,
+                                    )
+                            },
+                            onMuteToggle = {
+                                val wasMuted = readMuted()
+                                onMuteWithRefresh()
+                                // Report the settled Android state rather than
+                                // predicting it from the old icon.
+                                android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed({
+                                        val settledPercent = readVolPct()
+                                        val settledMuted = readMuted()
+                                        volPct = settledPercent
+                                        isMuted = settledMuted
+                                        com.portalpad.app.service.PortalPadForegroundService
+                                            .showGestureVolume(
+                                                percent = settledPercent,
+                                                muted = settledMuted,
+                                                clockwise = null,
+                                                unmuted = wasMuted && !settledMuted,
+                                            )
+                                    }, 60L)
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
-                        com.portalpad.app.ui.power.ExtinguishPowerButton(
-                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                    }
+                    val gestureRail: @Composable RowScope.() -> Unit = {
+                        GestureHandedPresetRail(
+                            selected = gesturePreset,
+                            railOnLeft = gestureRailOnLeft,
+                            menuOpen = gestureHandMenuOpen,
+                            onMenuOpenChange = { gestureHandMenuOpen = it },
+                            onRailSideChange = { left ->
+                                readerScope.launch {
+                                    app.prefs.setRemoteGestureRailLeft(left)
+                                }
+                            },
+                            onPreview = { preset ->
+                                previewGesturePreset(preset)
+                                if (preset == RemoteGesturePreset.VOLUME) {
+                                    com.portalpad.app.service.PortalPadForegroundService
+                                        .showGestureVolume(
+                                            percent = volPct,
+                                            muted = isMuted,
+                                            teachRotation = true,
+                                        )
+                                }
+                            },
+                            onCommitted = { preset ->
+                                commitGesturePreset(preset)
+                                if (preset == RemoteGesturePreset.VOLUME) {
+                                    com.portalpad.app.service.PortalPadForegroundService
+                                        .showGestureVolume(
+                                            percent = volPct,
+                                            muted = isMuted,
+                                            teachRotation = true,
+                                    )
+                                }
+                            },
+                            // The label extends inward from the narrow rail.
+                            // Keep it above the gesture surface in both layouts;
+                            // otherwise the later-drawn surface covers it when
+                            // the rail is on the left.
+                            modifier = Modifier
+                                .width(76.dp)
+                                .fillMaxHeight()
+                                .zIndex(1f),
                         )
-                        com.portalpad.app.ui.common.ModeStatusLabel(
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
-                        )
-                        // Slim "Input: Gesture ▾" pill, centered between the Mode label and the ▲.
-                        com.portalpad.app.ui.common.AttachedDropdownBox(
-                            expanded = overlayMenuOpen,
-                            onDismiss = { overlayMenuOpen = false },
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 26.dp),
-                            menuBackground = Color(0xFF1C1C20),
-                            menuBorder = AbPrimary.copy(alpha = 0.62f),
-                            anchor = { opensUp ->
-                            androidx.compose.foundation.layout.Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(AbPrimary.copy(alpha = 0.16f))
-                                    .border(1.5.dp, AbPrimary.copy(alpha = 0.62f), RoundedCornerShape(50))
-                                    .clickable {
-                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                        overlayMenuOpen = true
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                    }
+                    Row(
+                        Modifier.weight(1f).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (gestureRailOnLeft) {
+                            gestureRail()
+                            gestureSurface()
+                        } else {
+                            gestureSurface()
+                            gestureRail()
+                        }
+                    }
+                    // Guide and Exit stay out of the gesture hit area. Exit is
+                    // wider because it is the primary navigation action.
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth().height(46.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .weight(0.32f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(AbSurfaceElevated)
+                                .border(1.dp, Color(0xFF3C3358), RoundedCornerShape(16.dp))
+                                .clickable {
+                                    com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+                                    showRemoteGuide = true
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Input: ", color = AbPrimaryBright, style = MaterialTheme.typography.bodySmall)
-                                Text(
-                                    inputModeName,
-                                    color = Color(0xFFC9A9FF),
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = MaterialTheme.typography.bodySmall,
+                                Icon(
+                                    Icons.Filled.MenuBook,
+                                    contentDescription = null,
+                                    tint = AbPrimaryBright,
+                                    modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    if (opensUp) " \u25B4" else " \u25BE",
+                                    "Guides",
                                     color = AbPrimaryBright,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
-                            },
-                        ) {
-                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
-                                    if (di > 0) {
-                                        androidx.compose.material3.HorizontalDivider(
-                                            color = AbPrimary.copy(alpha = 0.30f),
-                                        )
-                                    }
-                                    com.portalpad.app.ui.common.CompactMenuRow(
-                                        label = label,
-                                        selected = value == inputMode,
-                                        selectedColor = AbPrimaryBright,
-                                        normalColor = AbOnSurface,
-                                    ) {
-                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                        setInputMode(value)
-                                        overlayMenuOpen = false
-                                    }
-                                }
                         }
-                    }
-                    // ─── Volume row (under the surface) ───────────────────────
-                    // Equal-width side slots (72dp) so the pill is centered with
-                    // the SAME gap to "Vol: %" (left) and the mute button (right):
-                    // the label is right-aligned in its slot (hugs the pill), the
-                    // mute is left-aligned (hugs the pill), and the pill carries
-                    // matched 12dp side margins.
-                    Spacer(Modifier.height(12.dp))
-                    androidx.compose.foundation.layout.Row(
-                        Modifier.fillMaxWidth().height(40.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.width(72.dp), contentAlignment = Alignment.CenterEnd) {
+                        Box(
+                            Modifier
+                                .weight(0.68f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(AbSurface)
+                                .border(
+                                    1.dp,
+                                    AbOnSurfaceMuted.copy(alpha = 0.35f),
+                                    RoundedCornerShape(16.dp),
+                                )
+                                .clickable {
+                                    com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+                                    setInputMode(0)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
-                                "Vol: $volPct%",
-                                color = AbPrimaryBright,
+                                "Tap to exit",
+                                color = AbOnSurface,
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
                             )
                         }
-                        HorizontalVolumeSlider(
-                            volPct = volPct,
-                            onSetVolumePct = { pct ->
-                                volPct = pct
-                                onSetVolumePct(pct)
-                            },
-                            modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-                        )
-                        Box(Modifier.width(72.dp), contentAlignment = Alignment.CenterStart) {
-                            Box(
-                                Modifier
-                                    .size(width = 48.dp, height = 40.dp)
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .border(1.dp, AbPrimaryBright, RoundedCornerShape(20.dp))
-                                    .clickable {
-                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                        onMuteWithRefresh()
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    if (isMuted) Icons.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                    contentDescription = if (isMuted) "Muted (tap to unmute)" else "Mute",
-                                    tint = AbPrimaryBright,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        }
-                    }
-                    // ─── Tap-to-exit strip ────────────────────────────────────
-                    // Elevated card (a step above the surface) spanning the same
-                    // width. Tapping returns to the normal remote by setting the
-                    // input mode back to D-pad, which drops gestureMode.
-                    Spacer(Modifier.height(10.dp))
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(AbSurfaceElevated)
-                            .border(1.dp, Color(0xFF3C3358), RoundedCornerShape(16.dp))
-                            .clickable {
-                                com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                setInputMode(0)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "Tap to exit",
-                            color = AbOnSurface,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
                     }
                 }
             }
@@ -1058,68 +1079,16 @@ fun MediaControlsPanel(
                 Column(
                     Modifier
                         .fillMaxSize()
-                        .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 16.dp),
+                        .padding(start = 20.dp, top = 0.dp, end = 20.dp, bottom = 16.dp),
                 ) {
-                    Box(Modifier.fillMaxWidth().height(58.dp)) {
-                        com.portalpad.app.ui.power.ExtinguishPowerButton(
-                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
-                        )
-                        com.portalpad.app.ui.common.ModeStatusLabel(
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
-                        )
-                        com.portalpad.app.ui.common.AttachedDropdownBox(
-                            expanded = overlayMenuOpen,
-                            onDismiss = { overlayMenuOpen = false },
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 26.dp),
-                            menuBackground = Color(0xFF1C1C20),
-                            menuBorder = AbPrimary.copy(alpha = 0.62f),
-                            anchor = { opensUp ->
-                            androidx.compose.foundation.layout.Row(
-                                Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(AbPrimary.copy(alpha = 0.16f))
-                                    .border(1.5.dp, AbPrimary.copy(alpha = 0.62f), RoundedCornerShape(50))
-                                    .clickable {
-                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                        overlayMenuOpen = true
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Input: ", color = AbPrimaryBright, style = MaterialTheme.typography.bodySmall)
-                                Text(
-                                    inputModeName,
-                                    color = Color(0xFFC9A9FF),
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Text(
-                                    if (opensUp) " \u25B4" else " \u25BE",
-                                    color = AbPrimaryBright,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            },
-                        ) {
-                                listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader").forEachIndexed { di, (value, label) ->
-                                    if (di > 0) {
-                                        androidx.compose.material3.HorizontalDivider(
-                                            color = AbPrimary.copy(alpha = 0.30f),
-                                        )
-                                    }
-                                    com.portalpad.app.ui.common.CompactMenuRow(
-                                        label = label,
-                                        selected = value == inputMode,
-                                        selectedColor = AbPrimaryBright,
-                                        normalColor = AbOnSurface,
-                                    ) {
-                                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                                        setInputMode(value)
-                                        overlayMenuOpen = false
-                                    }
-                                }
-                        }
-                    }
+                    RemoteInputOverlayHeader(
+                        inputMode = inputMode,
+                        inputModeName = inputModeName,
+                        menuOpen = overlayMenuOpen,
+                        onMenuOpenChange = { overlayMenuOpen = it },
+                        onSelectInputMode = setInputMode,
+                    )
+                    Spacer(Modifier.height(10.dp))
                     ReaderControls(
                         flipMethod = readerFlip,
                         onSelectFlip = { readerScope.launch { app.prefs.setReaderFlipMethod(it) } },
@@ -1199,6 +1168,235 @@ fun MediaControlsPanel(
             }
         }
 
+    }
+}
+
+/**
+ * Shared Remote Input control. Gesture mode intentionally reuses this exact
+ * two-line anchor and menu, so changing modes never changes its dimensions or
+ * styling.
+ */
+private val RemoteSelectorWidth = 76.dp
+
+/**
+ * Shared Gesture/Reader header. Both modes use the same measured row so Power,
+ * Mode, and the two-line Input selector remain pixel-identical when switching.
+ */
+@Composable
+private fun RemoteInputOverlayHeader(
+    inputMode: Int,
+    inputModeName: String,
+    menuOpen: Boolean,
+    onMenuOpenChange: (Boolean) -> Unit,
+    onSelectInputMode: (Int) -> Unit,
+) {
+    Box(Modifier.fillMaxWidth()) {
+        com.portalpad.app.ui.power.ExtinguishPowerButton(
+            modifier = Modifier.align(Alignment.CenterStart),
+        )
+        com.portalpad.app.ui.common.ModeStatusLabel(
+            modifier = Modifier.align(Alignment.Center),
+        )
+        RemoteInputModeDropdown(
+            inputMode = inputMode,
+            inputModeName = inputModeName,
+            expanded = menuOpen,
+            onExpandedChange = onMenuOpenChange,
+            onSelect = onSelectInputMode,
+            modifier = Modifier.align(Alignment.CenterEnd),
+        )
+    }
+}
+
+@Composable
+private fun RemoteInputModeDropdown(
+    inputMode: Int,
+    inputModeName: String,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    com.portalpad.app.ui.common.AttachedDropdownBox(
+        expanded = expanded,
+        onDismiss = { onExpandedChange(false) },
+        modifier = modifier,
+        menuBackground = Color(0xFF1C1C20),
+        menuBorder = AbPrimary.copy(alpha = 0.62f),
+        anchor = { opensUp ->
+            Box(
+                Modifier
+                    .width(RemoteSelectorWidth)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (inputMode != 0) {
+                            AbPrimary.copy(alpha = 0.16f)
+                        } else {
+                            Color(0xFF1C1C20)
+                        },
+                    )
+                    .border(
+                        1.5.dp,
+                        if (inputMode != 0) {
+                            AbPrimary.copy(alpha = 0.78f)
+                        } else {
+                            Color(0xFFEDEDE8).copy(alpha = 0.18f)
+                        },
+                        RoundedCornerShape(14.dp),
+                    )
+                    .clickable {
+                        com.portalpad.app.PortalPadApp.instance.injector
+                            .buzz(longPress = false)
+                        onExpandedChange(true)
+                    }
+                    .padding(vertical = 5.dp, horizontal = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "Input:",
+                        color = if (inputMode != 0) AbPrimaryBright else Color(0xFF8E8E96),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            inputModeName,
+                            color = if (inputMode != 0) Color(0xFFC9A9FF) else Color(0xFFE2E2DE),
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                        )
+                        Text(
+                            if (opensUp) " \u25B4" else " \u25BE",
+                            color = if (inputMode != 0) AbPrimaryBright else Color(0xFF8E8E96),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        },
+    ) {
+        listOf(0 to "D-pad", 1 to "Scroll", 2 to "Gesture", 3 to "Reader")
+            .forEachIndexed { index, (value, label) ->
+                if (index > 0) {
+                    androidx.compose.material3.HorizontalDivider(
+                        color = AbPrimary.copy(alpha = 0.30f),
+                    )
+                }
+                com.portalpad.app.ui.common.CompactMenuRow(
+                    label = label,
+                    selected = value == inputMode,
+                    selectedColor = AbPrimaryBright,
+                    normalColor = AbOnSurface,
+                ) {
+                    com.portalpad.app.PortalPadApp.instance.injector
+                        .buzz(longPress = false)
+                    onSelect(value)
+                    onExpandedChange(false)
+                }
+            }
+    }
+}
+
+/**
+ * Phone-only handedness control plus the Gesture preset rail. The dropdown
+ * moves with the rail and sits below its "Slide or tap" instruction.
+ */
+@Composable
+private fun GestureHandedPresetRail(
+    selected: RemoteGesturePreset,
+    railOnLeft: Boolean,
+    menuOpen: Boolean,
+    onMenuOpenChange: (Boolean) -> Unit,
+    onRailSideChange: (Boolean) -> Unit,
+    onPreview: (RemoteGesturePreset) -> Unit,
+    onCommitted: (RemoteGesturePreset) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        GesturePresetScrubber(
+            selected = selected,
+            onPreview = onPreview,
+            onCommitted = onCommitted,
+            labelTowardEnd = railOnLeft,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+        Text(
+            "Slide or tap",
+            color = AbOnSurfaceMuted,
+            style = MaterialTheme.typography.labelSmall,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        com.portalpad.app.ui.common.AttachedDropdownBox(
+            expanded = menuOpen,
+            onDismiss = { onMenuOpenChange(false) },
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            menuBackground = Color(0xFF1C1C20),
+            menuBorder = AbPrimary.copy(alpha = 0.62f),
+            anchor = { opensUp ->
+                Row(
+                    Modifier
+                        .width(RemoteSelectorWidth)
+                        .clip(RoundedCornerShape(50))
+                        // Secondary layout preference: deliberately quieter
+                        // than the purple-emphasized Input selector above.
+                        .background(AbSurface)
+                        .border(
+                            1.dp,
+                            AbOnSurfaceMuted.copy(alpha = 0.38f),
+                            RoundedCornerShape(50),
+                        )
+                        .clickable {
+                            com.portalpad.app.PortalPadApp.instance.injector
+                                .buzz(longPress = false)
+                            onMenuOpenChange(true)
+                        }
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (railOnLeft) "Left" else "Right",
+                        color = if (menuOpen) AbPrimaryBright else AbOnSurfaceMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        if (opensUp) "\u25B4" else "\u25BE",
+                        color = AbPrimaryBright,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            },
+        ) {
+            listOf(false to "Right hand", true to "Left hand")
+                .forEachIndexed { index, (left, label) ->
+                    if (index > 0) {
+                        androidx.compose.material3.HorizontalDivider(
+                            color = AbPrimary.copy(alpha = 0.30f),
+                        )
+                    }
+                    com.portalpad.app.ui.common.CompactMenuRow(
+                        label = label,
+                        selected = left == railOnLeft,
+                        selectedColor = AbPrimaryBright,
+                        normalColor = AbOnSurface,
+                    ) {
+                        com.portalpad.app.PortalPadApp.instance.injector
+                            .buzz(longPress = false)
+                        onRailSideChange(left)
+                        onMenuOpenChange(false)
+                    }
+                }
+        }
     }
 }
 
@@ -2106,92 +2304,6 @@ private fun VolumeSlider(
                 .fillMaxHeight(volPct / 100f)
                 .clip(RoundedCornerShape(22.dp))
                 .background(VolButtonColor),
-        )
-    }
-}
-
-
-/**
- * Horizontal volume pill used in gesture mode. Same theme as the vertical
- * [VolumeSlider] — dark #1E1E24 track, AbPrimaryBright border, VolButtonColor
- * fill — but laid out left→right (0% left, 100% right) with a draggable thumb.
- * The visible track is slim (16dp) while the touch target is the full row height
- * (so it's easy to grab). Writes are throttled to actual percent changes, the
- * same as the vertical slider.
- */
-@Composable
-private fun HorizontalVolumeSlider(
-    volPct: Int,
-    onSetVolumePct: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var trackWidthPx by remember { mutableStateOf(1f) }
-
-    fun pctFromX(x: Float): Int {
-        val frac = (x / trackWidthPx).coerceIn(0f, 1f)
-        return (frac * 100f).toInt().coerceIn(0, 100)
-    }
-
-    BoxWithConstraints(
-        modifier
-            .fillMaxHeight()
-            .onSizeChanged { trackWidthPx = it.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(Unit) {
-                // Throttle: only write when the rounded percent actually changes
-                // during the drag (AudioManager writes are the expensive part).
-                var lastSent = -1
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                        val p = pctFromX(offset.x)
-                        lastSent = p
-                        onSetVolumePct(p)
-                    },
-                    onDragEnd = { lastSent = -1 },
-                ) { change, _ ->
-                    val p = pctFromX(change.position.x)
-                    if (p != lastSent) {
-                        lastSent = p
-                        onSetVolumePct(p)
-                    }
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
-                    onSetVolumePct(pctFromX(offset.x))
-                }
-            },
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        val fullWidth = maxWidth
-        // Slim track + left→right fill.
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(16.dp)
-                .clip(RoundedCornerShape(50))
-                .background(Color(0xFF1E1E24))
-                .border(1.dp, AbPrimaryBright, RoundedCornerShape(50)),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth((volPct / 100f).coerceIn(0f, 1f))
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(50))
-                    .background(VolButtonColor),
-            )
-        }
-        // Thumb centered on the fill edge (18dp, with the usual half-overhang at
-        // the extremes, matching a normal slider handle).
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .offset(x = fullWidth * (volPct / 100f) - 9.dp)
-                .size(18.dp)
-                .clip(CircleShape)
-                .background(AbPrimaryBright)
-                .border(2.dp, Color(0xFF2A2433), CircleShape),
         )
     }
 }

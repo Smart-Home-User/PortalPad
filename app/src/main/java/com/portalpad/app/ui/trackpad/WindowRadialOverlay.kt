@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +34,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.portalpad.app.PortalPadApp
+import com.portalpad.app.service.PortalPadAccessibilityService
 import com.portalpad.app.service.PortalPadForegroundService
 import com.portalpad.app.ui.theme.AbAccent
 import com.portalpad.app.ui.theme.AbOnSurface
@@ -58,6 +58,8 @@ import kotlinx.coroutines.launch
  * on an upper ring + a lower "window size" arch. Ring/arch actions arm on first
  * tap (showing their name) and run on a second tap; the center runs immediately.
  * Actions that don't apply at the current window count are dimmed and inert.
+ * The unavailable caption action stays dimmed and uses the wheel's label pill
+ * to explain why it cannot run instead of silently ignoring the tap.
  *
  * State comes from the shared [com.portalpad.app.service.WindowMonitor] snapshot +
  * the saved-session flow (same source the top bar uses). Actions are dispatched to
@@ -69,6 +71,7 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
     val app = PortalPadApp.instance
     val snap by app.windowMonitor.snapshot.collectAsState()
     val session by app.prefs.lastSession.collectAsState(initial = null)
+    val hasCaption by PortalPadAccessibilityService.captionAvailable.collectAsState()
 
     val count = snap.tasks.count {
         it.visible &&
@@ -95,10 +98,21 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
         "restoreSession" -> hasSession
         "restoreFreeform" -> hasMaximized
         "maximize" -> maximizable >= 1
+        "windowTopBar" -> count >= 1 && hasCaption
         else -> count >= 1 // minimize, closeAll
     }
 
     var armed by remember { mutableStateOf<String?>(null) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(hasCaption, count) {
+        if (!hasCaption && armed == "windowTopBar") armed = null
+        feedback = when {
+            hasCaption -> null
+            feedback == null -> null
+            count == 0 -> "Open a window to check support"
+            else -> "Window title bar unavailable"
+        }
+    }
 
     fun fire(id: String) {
         com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = true)
@@ -107,7 +121,18 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
     }
 
     fun tap(id: String) {
+        if (id == "windowTopBar" && !isLive(id)) {
+            com.portalpad.app.PortalPadApp.instance.injector.buzz(longPress = false)
+            armed = null
+            feedback = if (count == 0) {
+                "Open a window to check support"
+            } else {
+                "Window title bar unavailable"
+            }
+            return
+        }
         if (!isLive(id)) return
+        feedback = null
         if (armed == id) {
             fire(id)
         } else {
@@ -122,20 +147,12 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
         else -> "$count windows open"
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false,
-        ),
-    ) {
-        // Size to the REAL display, not the dialog window — same pinned-density
-        // vs dialog-window mismatch fixed in QuickWheelOverlay; see
-        // rememberRealScreenSizeDp for the full explanation.
-        val realScreen = com.portalpad.app.ui.common.rememberRealScreenSizeDp()
+    // Stay in TrackpadActivity's full-display window. Pixel limits a Compose
+    // Dialog to its app frame, leaving a bottom strip outside any dialog scrim.
+    androidx.activity.compose.BackHandler(onBack = onDismiss)
+    com.portalpad.app.ui.common.TransparentWheelNavigationBar()
         Box(
-            (if (realScreen != null) Modifier.size(realScreen) else Modifier.fillMaxSize())
+            Modifier.fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.45f))
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
             contentAlignment = Alignment.BottomCenter,
@@ -308,9 +325,10 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                                 .offset(
                                     x = (ARCH_RADIUS * cos(rad)).toFloat().dp,
                                     y = (ARCH_RADIUS * sin(rad)).toFloat().dp,
-                                ),
+                            ),
                             onTap = { tap(id) },
                             iconRes = ICONS[id],
+                            interactive = id == "windowTopBar" || isLive(id),
                         )
                     }
                     // Center: arrange evenly (one tap).
@@ -321,10 +339,9 @@ fun WindowRadialOverlay(onDismiss: () -> Unit) {
                 }
 
                 // Label pill: icon + name of the armed action, else a prompt.
-                LabelPill(armed)
+                LabelPill(armed, feedback)
             }
         }
-    }
 }
 
 @Composable
@@ -337,6 +354,7 @@ private fun WheelSlot(
     // Drawn vector face; when set it replaces the font glyph. Same icons the top
     // bar uses (see ICONS), so an action has one picture on both surfaces.
     iconRes: Int? = null,
+    interactive: Boolean = live,
 ) {
     val src = remember { MutableInteractionSource() }
     var m = modifier
@@ -348,7 +366,7 @@ private fun WheelSlot(
             color = if (armed) AbAccent else AbOnSurfaceDim.copy(alpha = 0.4f),
             shape = CircleShape,
         )
-    if (live) m = m.clickable(interactionSource = src, indication = null) { onTap() }
+    if (interactive) m = m.clickable(interactionSource = src, indication = null) { onTap() }
     Box(m.alpha(if (live) 1f else 0.3f), contentAlignment = Alignment.Center) {
         if (iconRes != null) {
             androidx.compose.material3.Icon(
@@ -381,8 +399,8 @@ private fun CenterHub(live: Boolean, onTap: () -> Unit) {
 }
 
 @Composable
-private fun LabelPill(armed: String?) {
-    val meta = armed?.let { META[it] }
+private fun LabelPill(armed: String?, feedback: String?) {
+    val meta = if (feedback == null) armed?.let { META[it] } else null
     val confirm = meta != null
     Box(
         Modifier
@@ -390,7 +408,11 @@ private fun LabelPill(armed: String?) {
             .background(AbSurfaceElevated)
             .border(
                 1.dp,
-                if (confirm) AbAccent else AbOnSurfaceDim.copy(alpha = 0.4f),
+                when {
+                    confirm -> AbAccent
+                    feedback != null -> AbPrimary.copy(alpha = 0.6f)
+                    else -> AbOnSurfaceDim.copy(alpha = 0.4f)
+                },
                 RoundedCornerShape(15.dp),
             )
             .padding(horizontal = 16.dp, vertical = 7.dp),
@@ -400,7 +422,14 @@ private fun LabelPill(armed: String?) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (meta != null) {
+            if (feedback != null) {
+                Text(
+                    feedback,
+                    color = AbPrimaryBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            } else if (meta != null) {
                 val iconRes = armed?.let { ICONS[it] }
                 if (iconRes != null) {
                     androidx.compose.material3.Icon(

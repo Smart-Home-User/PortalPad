@@ -50,6 +50,10 @@ class PortalPadForegroundService : Service() {
     private var dockOverlay: DockOverlay? = null
     private var dockPresentation: DockPresentation? = null
     private var cursorOverlay: com.portalpad.app.presentation.CursorOverlay? = null
+    /** Display-local KEEP_SCREEN_ON host for a capability-verified,
+     *  independently unlocked PortalPad VD. See [attachVdOverlays]. */
+    private var displayKeepAwakeOverlay:
+        com.portalpad.app.presentation.DisplayKeepAwakeOverlay? = null
     private var navButtonsOverlay: com.portalpad.app.presentation.NavButtonsOverlay? = null
     /** Desktop-windows (DeX-style) overlays. Only attached when the
      *  DESKTOP_MODE_ENABLED pref is on; null otherwise. */
@@ -79,6 +83,9 @@ class PortalPadForegroundService : Service() {
      *  can be re-applied after screen-on (One UI clobbers the panel's layerStack
      *  during the wake ColorFade). -1 when no mirror active. */
     private var systemMirrorVdId: Int = -1
+    /** Invalidates late asynchronous panel-retarget results after a newer feed
+     *  selection has already won. */
+    private var panelFeedGeneration: Int = 0
     /** TRANSIENT mirror override for permission dialogs. When true,
      *  [refreshExternalDisplay]'s panel-feed selection treats the panel as if
      *  System mirror were on, WITHOUT touching the user's saved PANEL_SYSTEM_MIRROR
@@ -824,18 +831,9 @@ class PortalPadForegroundService : Service() {
                     }.getOrDefault(true)
                     if (locked && physConnected && allowLock) {
                         Log.d("PortalPadSleep", "SCREEN_ON locked + display connected → re-asserting over keyguard")
-                        // NO launch here — deliberately. History: a reorder
-                        // returned DELIVERED_TO_TOP (no transition, no occlusion
-                        // re-eval); the trampoline that replaced it turned out to
-                        // SABOTAGE occlusion — measured to the millisecond:
-                        // DOZING→OCCLUDED had already STARTED on wake (the
-                        // showWhenLocked birth-attribute + relayout fixes work),
-                        // and the translucent trampoline's launch CANCELED it
-                        // into PRIMARY_BOUNCER (keyguard occlusion is granted
-                        // only to OPAQUE activities; a translucent launch over
-                        // the keyguard raises the bouncer instead). The flag
-                        // machinery alone is the fix; this log line stays so
-                        // captures show the moment's state.
+                        // No activity launch/reorder here. Pixel's PortalPad VD
+                        // is created ALWAYS_UNLOCKED when this preference is on,
+                        // so keyguard never acquires a sleep token for it.
                     }
                 }
             }
@@ -1764,6 +1762,22 @@ class PortalPadForegroundService : Service() {
         // keyboard isn't left behind after the user turns PortalPad off.
         runCatching { stopExtinguishForKeyboardSafety("disable") }
         runCatching { virtualDisplaySession.stop() }
+        val tdApp = applicationContext as PortalPadApp
+        if (com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice()) {
+            pickExternalDisplay()?.let { display ->
+                // The mirror is gone now, so switch the already-underneath guard
+                // to its stopped message before Pixel desktop can become visible.
+                com.portalpad.app.presentation.PixelDesktopGuardOverlay
+                    .showServiceStopped(applicationContext, display)
+                // Normal Stop brings MainActivity back within ~900ms. If the
+                // user deliberately left PortalPad, do not strand an overlay.
+                mainHandler.postDelayed({
+                    if (!tdApp.appInForeground.value && !tdApp.serviceRunning.value) {
+                        com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
+                    }
+                }, 2200L)
+            }
+        }
         // VD released. We deliberately do NOT force the glasses panel onto display
         // 0's layer stack here anymore. Step 1 above already restored the panel to
         // its saved NATIVE layer stack (and overlay mode never left it), which on an
@@ -1777,7 +1791,6 @@ class PortalPadForegroundService : Service() {
         // doesn't auto-mirror, the panel simply shows whatever that device shows a
         // plugged display natively — i.e. the same as if PortalPad weren't installed,
         // which is the correct "hands-off on stop" behavior.
-        val tdApp = applicationContext as PortalPadApp
         tdApp.setExternalDisplayId(null)
         tdApp.setPhysicalExternalDisplayId(null)
         tdApp.setVirtualDisplayId(null)
@@ -1794,6 +1807,12 @@ class PortalPadForegroundService : Service() {
         // Guarded by a pref check would be nice but a service onDestroy
         // can't easily block on DataStore; this behavior is what users
         // expect by default anyway.
+        // Same guard as the delayed reasserts below: if the user deliberately
+        // walked away (back / Home), a teardown must not haul them back.
+        if (tdApp.userLeftAt != 0L) {
+            Log.d(TAG, "bring-forward skipped — user left PortalPad deliberately")
+            return
+        }
         runCatching {
             // REORDER_TO_FRONT alone only works if MainActivity is already in a
             // task; if it isn't, the phone falls back to the last app. Use
@@ -1826,6 +1845,8 @@ class PortalPadForegroundService : Service() {
         dockOverlay?.dismiss(); dockOverlay = null
         dockPresentation?.dismiss(); dockPresentation = null
         cursorOverlay?.dismiss(); cursorOverlay = null
+        displayKeepAwakeOverlay?.dismiss(); displayKeepAwakeOverlay = null
+        com.portalpad.app.presentation.GestureFeedbackOverlay.dismiss()
         navButtonsOverlay?.dismiss(); navButtonsOverlay = null
         taskbarOverlay?.dismiss(); taskbarOverlay = null
         topWindowBarOverlay?.dismiss(); topWindowBarOverlay = null
@@ -1834,6 +1855,9 @@ class PortalPadForegroundService : Service() {
     }
 
     private fun dismissVdMirror() {
+        // Any in-flight asynchronous system-mirror start now belongs to an old
+        // feed selection and must not alter the replacement selected below.
+        ++panelFeedGeneration
         vdMirror?.dismiss(); vdMirror = null
         activeVdMirror = null
         runCatching { mirrorHud?.stop() }; mirrorHud = null
@@ -1969,6 +1993,7 @@ class PortalPadForegroundService : Service() {
             // — the layerStack retarget below doesn't care what surface the VD
             // renders into.
             dismissVdMirror()
+            val feedGeneration = panelFeedGeneration
             systemMirrorGlassesId = gid
             systemMirrorVdId = vdId
             mirrorModeActive = true
@@ -1981,8 +2006,35 @@ class PortalPadForegroundService : Service() {
                     // The transform collector only fires on pref changes; push the
                     // current screen-size/Side-Mode numbers into the new engine now.
                     reapplyScreenTransform()
+                } else {
+                    Log.w(TAG, "panel-feed: setPanelFeed($trigger) retarget FAILED glasses=$gid vd=$vdId")
+                    // startSystemMirror is a blocking shell/Binder operation, so
+                    // setPanelFeed returns before its verdict is known. Previously
+                    // a failure left the working overlay dismissed until the
+                    // permission-dialog safety timeout. Restore immediately, but
+                    // only if no newer feed selection superseded this attempt.
+                    mainHandler.post {
+                        if (
+                            feedGeneration == panelFeedGeneration &&
+                            mirrorModeActive &&
+                            systemMirrorGlassesId == gid &&
+                            systemMirrorVdId == vdId
+                        ) {
+                            if (transientMirrorForDialog) {
+                                endTransientMirrorInternal("retarget-failed")
+                            } else if (!setPanelFeed(
+                                    toMirror = false,
+                                    trigger = "$trigger-retarget-failed",
+                                )
+                            ) {
+                                refreshExternalDisplay(
+                                    force = true,
+                                    trigger = "$trigger-retarget-failed",
+                                )
+                            }
+                        }
+                    }
                 }
-                else Log.w(TAG, "panel-feed: setPanelFeed($trigger) retarget FAILED glasses=$gid vd=$vdId")
             }
             // Standalone HUD + fps poll — same as the reconcile's mirror block
             // (the overlay mirror's internal HUD died with it above).
@@ -2066,6 +2118,23 @@ class PortalPadForegroundService : Service() {
         // usable — nothing to flip, and we must not schedule a revert that would
         // later force the panel back.
         if (prefOn) return
+        // A live TYPE_ACCESSIBILITY_OVERLAY mirror (2032) is exempt from
+        // HIDE_NON_SYSTEM_OVERLAY_WINDOWS. Keep it in place: the native Android
+        // prompt is already rendered on the VD and remains visible and tappable
+        // through this mirror. This is capability-based rather than Pixel-only,
+        // so any device with a healthy 2032 host gets the safe path while a
+        // degraded TYPE_APPLICATION_OVERLAY (2038) host still uses the system
+        // mirror workaround below.
+        vdMirror?.let { mirror ->
+            if (mirror.isAttached && !mirror.isOnFallbackOverlay) {
+                Log.w(
+                    TAG,
+                    "permission dialog: keeping exempt 2032 overlay mirror; " +
+                        "transient system mirror not needed",
+                )
+                return
+            }
+        }
         if (transientMirrorForDialog) {
             // Already flipped for an earlier dialog in this burst — just push the
             // safety-revert deadline out so a chained prompt doesn't get cut off.
@@ -2431,6 +2500,30 @@ class PortalPadForegroundService : Service() {
     private fun attachVdOverlays(overlayDisplay: Display) {
         val app = applicationContext as PortalPadApp
 
+        // A capability-verified ALWAYS_UNLOCKED VD lives in its own power group.
+        // Injected input does not count as user activity there on stock Android,
+        // so AOSP can time the display out after ~10-15 seconds. Its standard
+        // FLAG_KEEP_SCREEN_ON contract is display-local in multi-display mode:
+        // this tiny invisible host keeps only the PortalPad VD awake. Drive the
+        // decision from what AirGlassesSession actually created, not a device
+        // manufacturer list.
+        if (virtualDisplaySession.independentUnlockedGroupActive) {
+            val existing = displayKeepAwakeOverlay
+            if (existing == null || existing.displayId != overlayDisplay.displayId) {
+                existing?.dismiss()
+                displayKeepAwakeOverlay =
+                    com.portalpad.app.presentation.DisplayKeepAwakeOverlay(
+                        this,
+                        overlayDisplay,
+                    ).also { it.show() }
+            } else if (!existing.isAttached) {
+                existing.show()
+            }
+        } else {
+            displayKeepAwakeOverlay?.dismiss()
+            displayKeepAwakeOverlay = null
+        }
+
         // Cursor overlay is attached at the TAIL of this method (after the dock),
         // not here — see the end of attachVdOverlays. Attaching it here too would
         // just be torn down and re-added moments later, and worse, an early attach
@@ -2730,6 +2823,21 @@ class PortalPadForegroundService : Service() {
         val lastId = lastReconciledDisplayId
         Log.d(TAG, "refreshExternalDisplay(trigger=$trigger force=$force) external=$newId lastReconciled=$lastId")
 
+        // Pixel's native desktop sits behind PortalPad's physical-panel mirror.
+        // Put an opaque guard on the panel BEFORE any fresh attach/rebuild, then
+        // add the mirror above it. If the mirror is briefly absent, users see a
+        // PortalPad reconnect screen rather than Pixel desktop.
+        if (
+            external != null &&
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.isPixelDevice() &&
+            (force || newId != lastId)
+        ) {
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.showRunning(
+                applicationContext,
+                external,
+            )
+        }
+
         // Idempotent fast path: same external display as last successful
         // reconcile, and nobody is forcing a re-reconcile. Skip the work.
         // This prevents the cursor-motion → onDisplayChanged feedback loop
@@ -2765,6 +2873,7 @@ class PortalPadForegroundService : Service() {
         }
 
         if (external == null) {
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
             app.setExternalDisplayId(null)
             app.setPhysicalExternalDisplayId(null)
             app.setVirtualDisplayId(null)
@@ -3282,6 +3391,19 @@ class PortalPadForegroundService : Service() {
                         }
                     },
                     onSurfaceGone = { virtualDisplaySession.unbindMirrorSurface() },
+                    onOverlayAttached = { windowType ->
+                        // A 2032 guard would sit above a mirror that had to fall
+                        // back to 2038. Remove it only after that fallback mirror
+                        // is attached, so PortalPad remains visible.
+                        if (
+                            com.portalpad.app.presentation.PixelDesktopGuardOverlay
+                                .isPixelDevice() &&
+                            windowType == android.view.WindowManager.LayoutParams
+                                .TYPE_APPLICATION_OVERLAY
+                        ) {
+                            com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
+                        }
+                    },
                 ).also { it.show() }
                 activeVdMirror = vdMirror
             } catch (t: Throwable) {
@@ -3330,6 +3452,9 @@ class PortalPadForegroundService : Service() {
         // display.
         if (!usingVd) {
             attachVdOverlays(overlayDisplay)
+            // Raw-display fallback intentionally uses the native desktop as its
+            // content surface. An opaque underlay cannot remain in that mode.
+            com.portalpad.app.presentation.PixelDesktopGuardOverlay.dismiss()
         }
 
         // First-attach actions, keyed on the OBSERVED null→attached transition
@@ -3358,17 +3483,7 @@ class PortalPadForegroundService : Service() {
                 }
             }.getOrDefault(true)
             if (autoActivate) {
-                // Same display-swap guard as returnToPortalPadIfAlive: pin the
-                // trackpad to the phone so a singleTask that drifted onto the VD
-                // isn't re-fronted on the glasses.
-                val opts = android.app.ActivityOptions.makeBasic().apply {
-                    runCatching { launchDisplayId = Display.DEFAULT_DISPLAY }
-                }
-                startActivity(
-                    Intent(this, TrackpadActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                    opts.toBundle(),
-                )
+                launchTrackpadOrShowBeamAirCastingWarning()
             }
         }
 
@@ -3390,6 +3505,52 @@ class PortalPadForegroundService : Service() {
         // for the same display will short-circuit (see the force/lastId
         // check at the top of this function).
         lastReconciledDisplayId = external.displayId
+    }
+
+    /**
+     * The service can reactivate TrackPad without passing through MainActivity
+     * (fresh display attach or service recovery). Keep that path under the same
+     * Beam Pro Air Casting guard as the visible Launch TrackPad button.
+     *
+     * This never changes Air Casting. If My Glasses says it is off, MainActivity
+     * presents the Root-or-settings choice; unknown/provider-unavailable states
+     * retain the existing launch behavior.
+     */
+    private fun launchTrackpadOrShowBeamAirCastingWarning() {
+        scope.launch {
+            val beamOff = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                XrealBeamProSettings.isAvailable(applicationContext) &&
+                    XrealBeamProSettings.readAirCastingState(applicationContext)
+                        .storedEnabled == false
+            }
+            if (beamOff) {
+                startActivity(
+                    Intent(this@PortalPadForegroundService, MainActivity::class.java)
+                        .addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                        )
+                        .putExtra(MainActivity.EXTRA_CHECK_BEAM_AIR_CASTING, true),
+                )
+                return@launch
+            }
+
+            // Same display-swap guard as returnToPortalPadIfAlive: pin the
+            // trackpad to the phone so a singleTask that drifted onto the VD
+            // isn't re-fronted on the glasses.
+            val opts = android.app.ActivityOptions.makeBasic().apply {
+                runCatching { launchDisplayId = Display.DEFAULT_DISPLAY }
+            }
+            startActivity(
+                Intent(this@PortalPadForegroundService, TrackpadActivity::class.java)
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    ),
+                opts.toBundle(),
+            )
+        }
     }
 
     private fun attachDock(display: Display, mode: DockDisplayMode, dockAttempt: Int = 0) {
@@ -4405,6 +4566,50 @@ class PortalPadForegroundService : Service() {
             svc.mainHandler.post { runCatching { svc.cursorOverlay?.raise() } }
         }
 
+        /** Confirm the active one-finger Gesture preset on the external display. */
+        fun showGesturePreset(preset: com.portalpad.app.data.RemoteGesturePreset) {
+            val svc = instance ?: return
+            val display = svc.lastOverlayDisplay ?: return
+            com.portalpad.app.presentation.GestureFeedbackOverlay.showPreset(
+                svc,
+                display,
+                preset.label,
+            )
+        }
+
+        /** Show or update the centered external Gesture volume OSD. */
+        fun showGestureVolume(
+            percent: Int,
+            muted: Boolean,
+            clockwise: Boolean? = null,
+            unmuted: Boolean = false,
+            teachRotation: Boolean = false,
+        ) {
+            val svc = instance ?: return
+            val display = svc.lastOverlayDisplay ?: return
+            val direction = when (clockwise) {
+                true -> com.portalpad.app.presentation.GestureFeedbackOverlay
+                    .VolumeDirection.CLOCKWISE
+                false -> com.portalpad.app.presentation.GestureFeedbackOverlay
+                    .VolumeDirection.COUNTERCLOCKWISE
+                null -> null
+            }
+            com.portalpad.app.presentation.GestureFeedbackOverlay.showVolume(
+                svc,
+                display,
+                percent,
+                muted,
+                direction,
+                unmuted,
+                teachRotation,
+            )
+        }
+
+        /** Remove a pending Gesture confirmation immediately when leaving Gesture. */
+        fun dismissGestureFeedback() {
+            com.portalpad.app.presentation.GestureFeedbackOverlay.dismiss()
+        }
+
         /** Flip to a transient system mirror for a permission dialog (overlay-mode
          *  users), so the native prompt is usable on the external display without
          *  the security overlay-hide blacking the panel. Reverts on a safety
@@ -4966,6 +5171,39 @@ class PortalPadForegroundService : Service() {
         fun runWindowAction(id: String) {
             instance?.topWindowBarOverlay?.runAction(id)
         }
+
+        /**
+         * Compatibility edge-resize preview. Kept behind the foreground
+         * service rather than tied to Pixel so another device can opt into the
+         * same fallback later without duplicating overlay plumbing.
+         */
+        fun showCompatibilityResizePreview(bounds: com.portalpad.app.data.WindowBounds) {
+            val svc = instance ?: return
+            svc.topWindowBarOverlay?.showCompatibilityResizePreview(bounds)
+            // The preview is added after the cursor window, so restack the
+            // existing cursor once to keep the resize glyph visibly on top.
+            svc.mainHandler.post { runCatching { svc.cursorOverlay?.raise() } }
+        }
+
+        fun updateCompatibilityResizePreview(bounds: com.portalpad.app.data.WindowBounds) {
+            instance?.topWindowBarOverlay?.updateCompatibilityResizePreview(bounds)
+        }
+
+        fun finishCompatibilityResizePreview() {
+            instance?.topWindowBarOverlay?.finishCompatibilityResizePreview()
+        }
+
+        fun cancelCompatibilityResizePreview() {
+            instance?.topWindowBarOverlay?.cancelCompatibilityResizePreview()
+        }
+
+        /** Whether the injected cursor is over one of PortalPad's visible
+         * external-display top-bar controls. */
+        fun cursorOverTopWindowBarControl(x: Float, y: Float): Boolean =
+            instance?.topWindowBarOverlay?.isVisibleControlAt(x, y) == true
+
+        fun cursorOverTopWindowBarSurface(x: Float, y: Float): Boolean =
+            instance?.topWindowBarOverlay?.isVisibleBarAt(x, y) == true
 
         /**
          * Decide and launch what should appear on the glasses at SESSION START

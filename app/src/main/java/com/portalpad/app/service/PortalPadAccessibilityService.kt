@@ -195,11 +195,35 @@ class PortalPadAccessibilityService : AccessibilityService() {
             val serviceRunning = runCatching {
                 (applicationContext as PortalPadApp).serviceRunning.value
             }.getOrDefault(false)
-            if (!serviceRunning || !n.isClickable || !n.isEnabled) {
+            // SH's opt-in toggle (Start page > Google Pixel). Mirrored to a
+            // @Volatile on the app so this event-thread read cannot suspend on
+            // DataStore. DEFAULT TRUE: unchanged for anyone who never opens the
+            // setting, and turning it off only ever takes the auto-answer away.
+            // serviceRunning stays in the gate deliberately - answering the
+            // sheet when PortalPad is not even running would WIDEN behaviour,
+            // and the handoff says do not widen it.
+            val autoDesktop = runCatching {
+                (applicationContext as PortalPadApp).autoDesktopOnConnectEnabled
+            }.getOrDefault(true)
+            // The Start page being open counts as "PortalPad is in use" just as
+            // much as the service running. Plugging a display in while looking
+            // at the Start page and having us ignore the sheet would leave the
+            // external display unavailable. Answering the genuine system dialog
+            // here does not manufacture a new dialog or alter USB state.
+            // Desktop, not Mirror - Mirror would register a display but leave it
+            // unusable.
+            // It also keeps the toggle honest: it is called "Choose Desktop
+            // automatically".
+            val startPage = runCatching {
+                (applicationContext as PortalPadApp).startPageForeground
+            }.getOrDefault(false)
+            val inUse = serviceRunning || startPage
+            if (!inUse || !autoDesktop || !n.isClickable || !n.isEnabled) {
                 Log.w(
                     TAG,
                     "CD-DIALOG found $CD_DESKTOP_BUTTON_ID clickable=${n.isClickable} " +
-                        "enabled=${n.isEnabled} serviceRunning=$serviceRunning — no click",
+                        "enabled=${n.isEnabled} serviceRunning=$serviceRunning " +
+                        "startPage=$startPage autoDesktop=$autoDesktop — no click",
                 )
                 return@runCatching
             }
@@ -1150,6 +1174,7 @@ class PortalPadAccessibilityService : AccessibilityService() {
                 }
             }
         }
+        publishCaptionAvailability(out.isNotEmpty())
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastHandleRectLog > 1500) {
             lastHandleRectLog = now
@@ -1638,7 +1663,7 @@ class PortalPadAccessibilityService : AccessibilityService() {
      *  so it's cheap enough for the scroll-mode center-tap hot path. Lets the
      *  center tap land ON the app even when it's a freeform window that doesn't
      *  fill the display (a plain display-center tap would hit the backdrop). */
-    fun foregroundAppWindowCenter(displayId: Int): Pair<Float, Float>? {
+    fun foregroundAppWindowBounds(displayId: Int): android.graphics.Rect? {
         val wins = runCatching { windowsOnAllDisplays.get(displayId) }.getOrNull() ?: return null
         val appWins = wins.filter {
             it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
@@ -1649,8 +1674,11 @@ class PortalPadAccessibilityService : AccessibilityService() {
             ?: return null
         val r = android.graphics.Rect().also { win.getBoundsInScreen(it) }
         if (r.width() <= 0 || r.height() <= 0) return null
-        return r.exactCenterX() to r.exactCenterY()
+        return r
     }
+
+    fun foregroundAppWindowCenter(displayId: Int): Pair<Float, Float>? =
+        foregroundAppWindowBounds(displayId)?.let { it.exactCenterX() to it.exactCenterY() }
 
     /** Visible system-keyboard regions on [displayId], in display coordinates.
      *
@@ -1951,6 +1979,7 @@ class PortalPadAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        resetCaptionAvailability()
         Log.i(TAG, "PortalPad accessibility service connected")
         val connection = NativeInputConnectionMonitor.snapshot(this, expectedPackage = null)
         Log.i(TAG, "DIAG-NATIVE-IC stage=SERVICE_CONNECTED ${connection.diag()}")
@@ -1967,7 +1996,10 @@ class PortalPadAccessibilityService : AccessibilityService() {
         // real keyboard suppressed. (The framework also resets it when the
         // service is disabled - this is the explicit belt to that suspender.)
         runCatching { softKeyboardController.showMode = SHOW_MODE_AUTO }
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            resetCaptionAvailability()
+        }
         targetNode?.let { runCatching { it.recycle() } }
         targetNode = null
         return super.onUnbind(intent)
@@ -2634,6 +2666,36 @@ class PortalPadAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "PortalPadA11y"
+
+        /**
+         * Whether Android currently exposes a SystemUI `caption_handle` on an
+         * external display. This is live window state, never a remembered
+         * device verdict: it starts false, turns true when a caption or its
+         * collapsed mini handle is observable, and returns false when neither
+         * is present. A short last-seen grace avoids flicker while SystemUI
+         * rebuilds window decor. TopWindowBarOverlay performs the steady poll;
+         * every other [captionHandles] caller also refreshes this shared value.
+         */
+        private val mutableCaptionAvailable = kotlinx.coroutines.flow.MutableStateFlow(false)
+        val captionAvailable: kotlinx.coroutines.flow.StateFlow<Boolean> = mutableCaptionAvailable
+        @Volatile private var captionLastSeenAt = 0L
+
+        private fun publishCaptionAvailability(found: Boolean) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (found) {
+                captionLastSeenAt = now
+                mutableCaptionAvailable.value = true
+            } else if (now - captionLastSeenAt >= CAPTION_AVAILABILITY_GRACE_MS) {
+                mutableCaptionAvailable.value = false
+            }
+        }
+
+        private fun resetCaptionAvailability() {
+            captionLastSeenAt = 0L
+            mutableCaptionAvailable.value = false
+        }
+
+        private const val CAPTION_AVAILABILITY_GRACE_MS = 4000L
 
         /** "Desktop" button on Pixel's connected-display bottom sheet. Matched by
          *  VIEW ID, never by label (localized, and reworded between versions). */

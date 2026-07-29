@@ -15,6 +15,7 @@ import android.view.InputEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import com.portalpad.app.DisplayUtil
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.lang.reflect.Method
@@ -2445,6 +2446,136 @@ class ShellUserService : IShellService.Stub {
             }
             sb.toString()
         } catch (t: Throwable) { "dump failed: $t" }
+    }
+
+    /**
+     * Reads Android's per-physical-display reconnect preference without baking
+     * in either a Binder transaction number or a device-specific unique id.
+     *
+     * Pixel Android 16 exposes get/setConnectionPreference; newer AOSP names
+     * the same pair get/setExternalDisplayConnectionPreference. Resolve both
+     * spellings by signature so an OTA can move the transaction without
+     * breaking PortalPad.
+     */
+    override fun getExternalDisplayConnectionPreference(): Int {
+        val uniqueId = currentPhysicalExternalDisplayUniqueId()
+            ?: return BoundShellBackend.DISPLAY_PREF_NO_DISPLAY
+        return readExternalDisplayConnectionPreference(uniqueId)
+    }
+
+    override fun setExternalDisplayConnectionPreference(preference: Int): Boolean {
+        if (preference != BoundShellBackend.DISPLAY_PREF_ASK &&
+            preference != BoundShellBackend.DISPLAY_PREF_SEPARATE
+        ) {
+            Log.w(TAG, "DISPLAY-PREF rejected unsafe value=$preference")
+            return false
+        }
+        val uniqueId = currentPhysicalExternalDisplayUniqueId() ?: return false
+        val manager = displayManagerBinderInterface() ?: return false
+        val method = findConnectionPreferenceMethod(manager, setter = true) ?: return false
+        return runCatching {
+            method.invoke(manager, uniqueId, preference)
+            val confirmed = readExternalDisplayConnectionPreference(uniqueId)
+            val ok = confirmed == preference
+            Log.w(
+                TAG,
+                "DISPLAY-PREF set uniqueId=$uniqueId requested=$preference " +
+                    "confirmed=$confirmed ok=$ok",
+            )
+            ok
+        }.onFailure {
+            Log.e(TAG, "DISPLAY-PREF set failed uniqueId=$uniqueId value=$preference", it)
+        }.getOrDefault(false)
+    }
+
+    private fun readExternalDisplayConnectionPreference(uniqueId: String): Int {
+        val manager = displayManagerBinderInterface()
+            ?: return BoundShellBackend.DISPLAY_PREF_UNSUPPORTED
+        val method = findConnectionPreferenceMethod(manager, setter = false)
+            ?: return BoundShellBackend.DISPLAY_PREF_UNSUPPORTED
+        return runCatching {
+            (method.invoke(manager, uniqueId) as? Number)?.toInt()
+                ?: BoundShellBackend.DISPLAY_PREF_UNSUPPORTED
+        }.onSuccess {
+            Log.d(TAG, "DISPLAY-PREF read uniqueId=$uniqueId value=$it")
+        }.onFailure {
+            Log.e(TAG, "DISPLAY-PREF read failed uniqueId=$uniqueId", it)
+        }.getOrDefault(BoundShellBackend.DISPLAY_PREF_UNSUPPORTED)
+    }
+
+    private fun currentPhysicalExternalDisplayUniqueId(): String? {
+        // Shizuku constructs this class through its no-arg constructor, while
+        // RootService supplies a Context. The system-context helper covers both.
+        val ctx = context ?: obtainSystemContext() ?: return null
+        val display = runCatching {
+            (ctx.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                .displays
+                .firstOrNull(DisplayUtil::isRealExternalDisplay)
+        }.getOrNull() ?: return null
+
+        // Display.getUniqueId is hidden on the app SDK but available inside this
+        // privileged process. If a ROM hides it more aggressively, DisplayInfo
+        // carries the same stable id and provides a second path.
+        val fromDisplay = runCatching {
+            val method = (display.javaClass.methods + display.javaClass.declaredMethods)
+                .first { it.name == "getUniqueId" && it.parameterCount == 0 }
+            method.isAccessible = true
+            method.invoke(display) as? String
+        }.getOrNull()
+        if (!fromDisplay.isNullOrBlank()) return fromDisplay
+
+        return runCatching {
+            val dmg = getDisplayManagerGlobal() ?: return@runCatching null
+            val method = getDisplayInfoMethod
+                ?: dmg.javaClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+                    .also { getDisplayInfoMethod = it }
+            val info = method.invoke(dmg, display.displayId) ?: return@runCatching null
+            val field = info.javaClass.getDeclaredField("uniqueId")
+            field.isAccessible = true
+            field.get(info) as? String
+        }.onFailure {
+            Log.e(TAG, "DISPLAY-PREF could not resolve display unique id", it)
+        }.getOrNull()
+    }
+
+    private fun displayManagerBinderInterface(): Any? = runCatching {
+        val serviceManager = Class.forName("android.os.ServiceManager")
+        val binder = serviceManager
+            .getMethod("getService", String::class.java)
+            .invoke(null, Context.DISPLAY_SERVICE) as? IBinder
+            ?: return@runCatching null
+        val stub = Class.forName("android.hardware.display.IDisplayManager\$Stub")
+        stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+    }.onFailure {
+        Log.e(TAG, "DISPLAY-PREF could not obtain IDisplayManager", it)
+    }.getOrNull()
+
+    private fun findConnectionPreferenceMethod(manager: Any, setter: Boolean): Method? {
+        val names = if (setter) {
+            setOf("setConnectionPreference", "setExternalDisplayConnectionPreference")
+        } else {
+            setOf("getConnectionPreference", "getExternalDisplayConnectionPreference")
+        }
+        val parameterCount = if (setter) 2 else 1
+        val candidates = (
+            manager.javaClass.methods.asList() +
+                manager.javaClass.interfaces.flatMap { it.methods.asList() }
+            ).distinctBy { it.name to it.parameterTypes.toList() }
+        return candidates.firstOrNull { method ->
+            method.name in names &&
+                method.parameterCount == parameterCount &&
+                method.parameterTypes.firstOrNull() == String::class.java &&
+                (!setter ||
+                    method.parameterTypes.getOrNull(1) == Int::class.javaPrimitiveType)
+        }?.also { runCatching { it.isAccessible = true } }
+            ?: run {
+                Log.w(
+                    TAG,
+                    "DISPLAY-PREF ${if (setter) "setter" else "getter"} unavailable; " +
+                        "methods=${candidates.map { it.name }.distinct().sorted()}",
+                )
+                null
+            }
     }
 
     override fun ping(message: String): String = "pong: $message; uid=${Process.myUid()}"

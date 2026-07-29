@@ -97,6 +97,15 @@ interface IShellService {
     // .setShouldShowSystemDecors in the privileged process.
     boolean setShouldShowSystemDecors(int displayId, boolean shouldShow);
 
+    // Physical-display reconnect preference (Pixel / stock Android).
+    // Returns 0=ask, 1=separate display, 2=mirror, -1=no connected physical
+    // external display, or -2 when this Android version does not expose the
+    // per-display API. The helper resolves the display's unique id itself.
+    int getExternalDisplayConnectionPreference();
+    // PortalPad deliberately accepts only 0 and 1; it never sets Mirror.
+    // True means the value was written and read back successfully.
+    boolean setExternalDisplayConnectionPreference(int preference);
+
     // ─── Virtual display lifecycle (reference pattern) ────────────────────
     int createVirtualDisplay(String name, int width, int height, int densityDpi, int flags, in Surface surface);
     boolean resizeVirtualDisplay(int virtualDisplayId, int width, int height, int densityDpi);

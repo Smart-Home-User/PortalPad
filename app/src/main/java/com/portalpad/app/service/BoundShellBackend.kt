@@ -66,6 +66,12 @@ interface BoundShellBackend {
      *  system decorations. Best-effort; needs the privileged process. */
     fun setShouldShowSystemDecors(displayId: Int, enabled: Boolean): Boolean
 
+    // Physical-display reconnect preference (Pixel / stock Android).
+    /** 0=ask, 1=separate display, 2=mirror, or one of the negative sentinels. */
+    fun getExternalDisplayConnectionPreference(): Int = DISPLAY_PREF_UNSUPPORTED
+    /** Only 0 (ask) and 1 (separate display) are accepted by the service. */
+    fun setExternalDisplayConnectionPreference(preference: Int): Boolean = false
+
     // ─── Virtual display lifecycle ──────────────────────────────────────
     fun createVirtualDisplay(name: String, w: Int, h: Int, dpi: Int, flags: Int, surface: Surface): Int
     fun resizeVirtualDisplay(vdId: Int, w: Int, h: Int, dpi: Int): Boolean
@@ -152,4 +158,12 @@ interface BoundShellBackend {
     /** Pointer devices present, for the device picker. "eventN<TAB>name"
      *  lines plus a trailing "OTHER<TAB>n" count of non-pointer devices. */
     fun listPointerDevices(): String
+
+    companion object {
+        const val DISPLAY_PREF_NO_DISPLAY = -1
+        const val DISPLAY_PREF_UNSUPPORTED = -2
+        const val DISPLAY_PREF_ASK = 0
+        const val DISPLAY_PREF_SEPARATE = 1
+        const val DISPLAY_PREF_MIRROR = 2
+    }
 }
